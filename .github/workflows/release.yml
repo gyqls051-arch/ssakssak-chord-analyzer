@@ -34,14 +34,21 @@ jobs:
           $tag = "${{ github.ref_name }}" -replace '^v',''
           $app = (Select-String -Path version.py -Pattern 'APP_VERSION = "([^"]+)"').Matches.Groups[1].Value
           if ($tag -ne $app) { throw "version mismatch: tag=$tag version.py=$app" }
+          $info = (Select-String -Path version_info.txt -Pattern "'ProductVersion','([^']+)'").Matches.Groups[1].Value
+          if ($info -ne $app) { throw "version mismatch: version_info.txt=$info version.py=$app" }
+          "APP_VERSION=$app" >> $env:GITHUB_ENV
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt pyinstaller
+          pip install -r requirements.txt pyinstaller==6.21.0
 
       - name: Run tests
-        run: python test_analyze.py
+        shell: pwsh
+        run: |
+          python test_analyze.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s tests
 
       - name: Build exe
         run: |
@@ -54,25 +61,39 @@ jobs:
           SSAK_SIGN_PFX: ${{ secrets.SSAK_SIGN_PFX }}
           SSAK_SIGN_PASSWORD: ${{ secrets.SSAK_SIGN_PASSWORD }}
         shell: pwsh
-        run: ./tools/sign_release.ps1 -Artifact "dist/SsakSsakChordAnalyzer.exe" -Product "SsakSsak Chord Analyzer" -Version "1.0.1"
+        run: ./tools/sign_release.ps1 -Artifact "dist/SsakSsakChordAnalyzer.exe" -Product "SsakSsak Chord Analyzer" -Version $env:APP_VERSION
+
+      # 서명이 파일 내용을 바꾸므로 해시는 반드시 서명 뒤에 만든다
+      - name: Write SHA256SUMS
+        shell: pwsh
+        run: |
+          $files = "dist/SsakSsakChordAnalyzer.exe", "LICENSE", "THIRD_PARTY_LICENSES.md", "README.md"
+          $lines = foreach ($f in $files) {
+            "{0}  {1}" -f (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLowerInvariant(), (Split-Path $f -Leaf)
+          }
+          [IO.File]::WriteAllText("$PWD/dist/SHA256SUMS.txt", ($lines -join "`n") + "`n")
 
       - name: Publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
         run: |
-          $ver = "${{ github.ref_name }}" -replace '^v',''
+          $ver = $env:APP_VERSION
           gh release create "${{ github.ref_name }}" `
             --repo ${{ github.repository }} `
             --title "싹싹김치 음원 코드 냠냠 v$ver" `
             --generate-notes `
             "dist/SsakSsakChordAnalyzer.exe" `
-            "LICENSE"
+            "dist/SHA256SUMS.txt" `
+            "LICENSE" `
+            "THIRD_PARTY_LICENSES.md" `
+            "README.md"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Bump version.json for auto-update
         shell: pwsh
         run: |
-          $ver = "${{ github.ref_name }}" -replace '^v',''
+          $ver = $env:APP_VERSION
           $j = Get-Content version.json -Raw | ConvertFrom-Json
           $j.latest_version = $ver
           $j | ConvertTo-Json -Depth 5 | Set-Content version.json -Encoding utf8

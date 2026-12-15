@@ -1,21 +1,91 @@
-# Third-Party Licenses
+# 제3자 구성요소 고지 (Third-Party Licenses)
 
-싹싹김치 음원 코드 냠냠은 아래 오픈소스 라이브러리를 사용합니다.
-각 라이선스 전문은 PyPI/프로젝트 저장소 또는 설치된 `site-packages` 내 `LICENSE` 파일에서 확인할 수 있습니다.
+싹싹김치 음원 코드 냠냠(`SsakSsakChordAnalyzer.exe`)은 **tkinter** 화면으로 만든 앱이며,
+아래 오픈소스 구성요소를 포함합니다. 앱 자체의 이용 조건은 `LICENSE`를 따르고,
+각 구성요소에는 해당 라이선스가 우선합니다.
 
-| 패키지 | 라이선스 | 용도 |
+- 목록 기준: `requirements.txt`, 소스의 실제 import, PyInstaller 빌드 결과물(Python 3.13, librosa 0.11.0)의 포함 목록
+- "확인 버전"은 2026-12-16에 `requirements.txt` 범위로 해석된 버전입니다. 빌드 시점에 따라 범위 안에서 달라질 수 있습니다.
+- 라이선스 전문과 저작권 표시는 각 출처와 해당 버전의 배포 패키지에 있습니다.
+
+## 1. 실행 환경
+
+| 구성요소 | 라이선스 | 용도 · 출처 |
 |---|---|---|
-| [librosa](https://librosa.org) | ISC | 크로마·비트·조성 분석 코어 |
-| [numpy](https://numpy.org) | BSD-3-Clause | 수치 연산 |
-| [scipy](https://scipy.org) | BSD-3-Clause | 신호 처리 |
-| [soundfile](https://python-soundfile.readthedocs.io) | BSD-3-Clause | wav/flac/ogg 디코딩 (libsndfile 번들, LGPL-2.1) |
-| [audioread](https://github.com/beetbox/audioread) | MIT | mp3/m4a 디코딩 폴백 |
-| [matplotlib](https://matplotlib.org) | PSF-based (BSD 호환) | 코드 타임라인 PNG |
-| [midiutil](https://github.com/MarkCWirt/MIDIUtil) | MIT | MIDI보내기 |
+| Python (CPython), tkinter | PSF-2.0 | 실행 환경과 화면 · <https://docs.python.org/3/license.html> |
+| Tcl/Tk 8.6 | Tcl/Tk License (BSD 계열) | tkinter 화면 엔진 · <https://www.tcl-lang.org/software/tcltk/license.html> |
+| OpenSSL 3 | Apache-2.0 | 업데이트 확인의 HTTPS · <https://www.openssl.org/source/license.html> |
+| libffi | MIT | ctypes · <https://github.com/libffi/libffi> |
+| zlib | Zlib | 압축 · <https://zlib.net/zlib_license.html> |
+| Microsoft Visual C++ / Universal CRT, VCOMP | Microsoft 재배포 가능 코드 | C/C++ 실행 라이브러리 · <https://learn.microsoft.com/visualstudio/releases/2022/redistribution> |
+| PyInstaller 부트로더 | GPL-2.0-or-later, 부트로더 예외 | 실행 파일 시작 코드. 예외 조항에 따라 앱에는 GPL이 적용되지 않음 · <https://pyinstaller.org/en/stable/license.html> |
 
-## 참고
+## 2. 직접 사용하는 라이브러리 (`requirements.txt`)
 
-- **libsndfile**(soundfile 휠에 동봉)은 LGPL-2.1입니다. GUI exe는 PyInstaller onefile로
-  번들되며, 소스는 본 리포지토리에서 공개됩니다.
-- mp3/m4a 재생은 시스템 ffmpeg/audioread 백엔드를 사용할 수 있습니다.
-- 분석 결과는 참고용 근사치입니다. 실제 채보·편곡을 대체하지 않습니다.
+| 패키지 | 확인 버전 | 라이선스 | 용도 · 출처 |
+|---|---|---|---|
+| librosa | 0.11.0 | ISC | 크로마 · 비트 · 조성 분석 · <https://github.com/librosa/librosa> |
+| numpy | 2.4.6 | BSD-3-Clause (동봉 코드: 0BSD, MIT, Zlib, CC0-1.0) | 수치 연산 · <https://github.com/numpy/numpy> |
+| scipy | 1.18.1 | BSD-3-Clause | 신호 처리 · <https://github.com/scipy/scipy> |
+| soundfile | 0.14.0 | BSD-3-Clause | 오디오 읽기 · <https://github.com/bastibe/python-soundfile> |
+| matplotlib | 3.11.2 | Matplotlib License (PSF 기반) | 코드 타임라인 PNG · <https://github.com/matplotlib/matplotlib> |
+| audioread | 3.1.0 | MIT | 오디오 읽기 대체 경로 · <https://github.com/beetbox/audioread> |
+| midiutil | 1.2.1 | MIT | MIDI 저장 · <https://github.com/MarkCWirt/MIDIUtil> |
+
+## 3. 위 라이브러리와 함께 포함되는 구성요소
+
+| 구성요소 | 라이선스 | 출처 |
+|---|---|---|
+| numba | BSD-2-Clause | <https://github.com/numba/numba> |
+| llvmlite (LLVM 포함) | BSD-2-Clause, Apache-2.0 WITH LLVM-exception | <https://github.com/numba/llvmlite> |
+| scikit-learn | BSD-3-Clause | <https://github.com/scikit-learn/scikit-learn> |
+| joblib | BSD-3-Clause | <https://github.com/joblib/joblib> |
+| cloudpickle | BSD-3-Clause | <https://github.com/cloudpipe/cloudpickle> |
+| threadpoolctl | BSD-3-Clause | <https://github.com/joblib/threadpoolctl> |
+| narwhals | MIT | <https://github.com/narwhals-dev/narwhals> |
+| soxr (libsoxr 포함) | **LGPL-2.1-or-later** | <https://github.com/dofuuz/python-soxr> |
+| libsndfile 1.2.2 | **LGPL-2.1-or-later** | <https://github.com/libsndfile/libsndfile> |
+| mpg123 (libsndfile에 포함) | **LGPL-2.1** | <https://www.mpg123.de> |
+| LAME 3.100 (libsndfile에 포함) | **LGPL-2.0-or-later** | <https://lame.sourceforge.io> |
+| FLAC, Ogg, Vorbis, Opus (libsndfile에 포함) | BSD-3-Clause | <https://xiph.org> |
+| OpenBLAS (numpy · scipy에 포함) | BSD-3-Clause | <https://github.com/OpenMathLib/OpenBLAS> |
+| GCC 런타임 (OpenBLAS에 포함) | GPL-3.0 WITH GCC-exception-3.1 | <https://gcc.gnu.org/onlinedocs/libstdc++/manual/license.html> |
+| decorator | BSD-2-Clause | <https://github.com/micheles/decorator> |
+| lazy-loader | BSD-3-Clause | <https://github.com/scientific-python/lazy-loader> |
+| msgpack | Apache-2.0 | <https://github.com/msgpack/msgpack-python> |
+| pooch | BSD-3-Clause | <https://github.com/fatiando/pooch> |
+| platformdirs | MIT | <https://github.com/tox-dev/platformdirs> |
+| packaging | Apache-2.0 OR BSD-2-Clause | <https://github.com/pypa/packaging> |
+| requests | Apache-2.0 | <https://github.com/psf/requests> |
+| urllib3 | MIT | <https://github.com/urllib3/urllib3> |
+| certifi | MPL-2.0 | <https://github.com/certifi/python-certifi> |
+| charset-normalizer | MIT | <https://github.com/jawah/charset_normalizer> |
+| idna | BSD-3-Clause | <https://github.com/kjd/idna> |
+| typing-extensions | PSF-2.0 | <https://github.com/python/typing_extensions> |
+| cffi | MIT 계열 (2.1.1: MIT-0) | <https://github.com/python-cffi/cffi> |
+| pycparser | BSD-3-Clause | <https://github.com/eliben/pycparser> |
+| contourpy | BSD-3-Clause | <https://github.com/contourpy/contourpy> |
+| kiwisolver | BSD-3-Clause | <https://github.com/nucleic/kiwi> |
+| cycler | BSD-3-Clause | <https://github.com/matplotlib/cycler> |
+| fontTools | MIT | <https://github.com/fonttools/fonttools> |
+| Pillow | MIT-CMU (HPND) | <https://github.com/python-pillow/Pillow> |
+| pyparsing | MIT | <https://github.com/pyparsing/pyparsing> |
+| python-dateutil | Apache-2.0 / BSD-3-Clause | <https://github.com/dateutil/dateutil> |
+| six | MIT | <https://github.com/benjaminp/six> |
+| FreeType (matplotlib · Pillow에 포함) | FreeType License (FTL) | <https://freetype.org/license.html> |
+| DejaVu · STIX 글꼴 (matplotlib에 포함) | Bitstream Vera 계열 / STIX Font License | <https://dejavu-fonts.github.io/License.html>, <https://www.stixfonts.org> |
+| setuptools | MIT | <https://github.com/pypa/setuptools> |
+| standard-aifc, standard-sunau, standard-chunk, audioop-lts (Python 3.13 빌드만) | PSF-2.0 | <https://github.com/youknowone/python-deadlib>, <https://github.com/AbstractUmbra/audioop> |
+| Lucide 아이콘 (앱 아이콘) | ISC | `assets/brand/LUCIDE-LICENSE.txt` |
+
+## 4. LGPL 구성요소 안내
+
+libsndfile(및 포함된 mpg123 · LAME)과 soxr은 수정하지 않고 사용합니다. 각 소스 코드는 위 출처에서 받을 수 있습니다.
+앱의 소스와 빌드 스크립트는 <https://github.com/gyqls051-arch/ssakssak-chord-analyzer>에 있으며,
+해당 라이브러리를 바꾼 뒤 `build_exe.bat`으로 실행 파일을 다시 만들 수 있습니다.
+이 목적의 교체와 디버깅을 위한 역공학은 제한하지 않습니다.
+
+## 5. 포함하지 않는 것
+
+- **ffmpeg**은 실행 파일에 들어 있지 않습니다. PC에 따로 설치된 경우 audioread가 m4a 등을 읽을 때 사용할 수 있습니다.
+- `mido`(MIT)는 개발용 테스트에서만 선택적으로 쓰며 배포 파일에 들어가지 않습니다.

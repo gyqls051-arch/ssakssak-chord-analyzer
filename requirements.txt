@@ -1,7 +1,9 @@
-librosa>=0.10.0
-numpy>=1.23
-scipy>=1.9
-soundfile>=0.12
-matplotlib>=3.6
-audioread>=3.0
-midiutil>=1.2
+# 상한은 2026-12-16 Python 3.12/3.13 (Windows)에서 함께 해석되는 것을 확인한 범위다.
+# 올릴 때는 test_analyze.py 를 통과시킨 뒤 바꾼다.
+librosa>=0.10.2,<0.12
+numpy>=1.26,<2.5
+scipy>=1.13,<1.19
+soundfile>=0.12.1,<0.15
+matplotlib>=3.8,<3.12
+audioread>=3.0.1,<4
+midiutil>=1.2.1,<2

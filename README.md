@@ -22,7 +22,15 @@ mp3/wav(및 flac/m4a/ogg) 파일을 분석해서 **코드 진행**과 **조성(�
 | 🖼 이미지 저장 | 코드 타임라인 그림 (.png) |
 | 🎹 MIDI 저장 | 코드 진행 미디 파일 (.mid) — DAW/미디 플레이어에서 재생 가능 |
 
-저장 위치는 매번 직접 선택할 수 있습니다 (기본값: 음원 파일 옆).
+저장 위치는 매번 직접 선택할 수 있습니다 (기본값: 음원 파일 옆). 저장이 끝나면 **[폴더 열기]**로 바로 이동합니다.
+분석은 **[분석 중단]**으로 멈출 수 있으며, 진행 중이던 단계가 끝난 뒤 멈춥니다. 앱은 한 번에 하나만 실행됩니다.
+
+### 업데이트
+
+시작할 때와 **[업데이트 확인]**을 누를 때 새 버전을 확인합니다. 인터넷이 없어도 분석 기능은 그대로 동작합니다.
+디지털 서명이 없는 실행 파일은 자동 설치하지 않고, 이유와 함께
+[공식 릴리스 페이지](https://github.com/gyqls051-arch/ssakssak-chord-analyzer/releases/latest)를 여는 버튼을 보여 줍니다.
+받은 파일은 같은 페이지의 `SHA256SUMS.txt`로 확인할 수 있습니다.
 
 ## 파이썬으로 직접 실행
 
@@ -78,10 +86,11 @@ python analyze.py --input song.mp3 --output chords.txt --sevenths --visualize
 ### 테스트 실행 (코드 수정 후 필수)
 
 ```bash
-python test_analyze.py
+python test_analyze.py                  # 분석 엔진 (librosa 필요)
+python -m unittest discover -s tests    # 화면 · 업데이트 · 배포 설정 (librosa 불필요)
 ```
 
-39개 테스트: 템플릿 생성, 코드 이름 파싱(샤프 루트 회귀 포함), 로마 숫자 변환,
+`test_analyze.py` 39개 테스트: 템플릿 생성, 코드 이름 파싱(샤프 루트 회귀 포함), 로마 숫자 변환,
 조성 추정, 스무딩, 패턴 감지, 합성 음원 통합 테스트, 에러 처리.
 
 ### exe 재빌드
@@ -97,6 +106,9 @@ python test_analyze.py
 | `analyze.py` | 분석 로직 전체 (CLI로도 단독 실행 가능) |
 | `gui.py` | GUI 껍데기 — 분석은 analyze.py 를 그대로 호출 |
 | `test_analyze.py` | 테스트 스위트 (39개) |
+| `tests/test_gui_guards.py` | 단일 실행, 업데이트 안내, 주소 검증, 배포 설정 테스트 |
+| `ssak_update.py`, `ssak_installer.py` | 싹싹김치 공용 업데이트 모듈의 사본 (여기서 고치지 않음) |
+| `THIRD_PARTY_LICENSES.md` | 포함된 오픈소스 고지 |
 | `build_exe.bat` | 원클릭 빌드 스크립트 |
 | `dist/SsakSsakChordAnalyzer.exe` | 배포용 GUI 프로그램 |
 
