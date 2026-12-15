@@ -374,7 +374,7 @@ class App:
                   ).pack(fill="x")
 
         # --- 하단 요소는 창이 작아도 잘리지 않게 본문보다 먼저 배치한다 ---
-        # 자매제품 한 줄 배너 (OFFCUT STUDIO) — 고정 문구라 오프라인에서도 그대로다
+        # 추천 도구(AD) 한 줄 배너 (OFFCUT STUDIO) — 고정 문구라 오프라인에서도 그대로다
         adbar = tk.Frame(root, bg="#28324c")
         adbar.pack(fill="x", side="bottom")
         tk.Button(adbar, text="보러가기", command=lambda: self.visit(OFFCUT_URL),
@@ -382,7 +382,7 @@ class App:
                   activeforeground="#ffffff", relief="flat", bd=0, cursor="hand2",
                   font=("Malgun Gothic", 8), padx=8, pady=1
                   ).pack(side="right", padx=10, pady=4)
-        tk.Label(adbar, text="자매 제품  ·  OFFCUT STUDIO — 긴 영상, 컷만 쏙쏙 뽑는 프리미어 편집 가속기",
+        tk.Label(adbar, text="추천 도구 · AD  |  OFFCUT STUDIO — 긴 영상, 컷만 쏙쏙 뽑는 프리미어 편집 가속기",
                  bg="#28324c", fg="#cdd3e2", font=("Malgun Gothic", 8), anchor="w"
                  ).pack(side="left", fill="x", expand=True, padx=(10, 0))
 
