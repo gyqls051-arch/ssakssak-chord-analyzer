@@ -10,10 +10,11 @@ python -m venv .build_venv || goto :error
 
 echo [2/4] Installing dependencies (this takes a while)...
 .build_venv\Scripts\python.exe -m pip install --quiet --upgrade pip || goto :error
-.build_venv\Scripts\python.exe -m pip install --quiet -r requirements.txt pyinstaller || goto :error
+.build_venv\Scripts\python.exe -m pip install --quiet -r requirements.txt pyinstaller==6.21.0 || goto :error
 
 echo [3/4] Running tests...
 .build_venv\Scripts\python.exe test_analyze.py || goto :error
+.build_venv\Scripts\python.exe -m unittest discover -s tests || goto :error
 
 echo [4/4] Building GUI exe...
 .build_venv\Scripts\python.exe -m PyInstaller --noconfirm --onefile --windowed --version-file version_info.txt --icon "assets/brand/app.ico" --add-data "assets/brand;assets/brand" --name "SsakSsakChordAnalyzer" ^
