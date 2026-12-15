@@ -6,7 +6,7 @@
 
 - 목록 기준: `requirements.txt`, 소스의 실제 import, PyInstaller 빌드 결과물(Python 3.13, librosa 0.11.0)의 포함 목록
 - "확인 버전"은 2026-12-16에 `requirements.txt` 범위로 해석된 버전입니다. 빌드 시점에 따라 범위 안에서 달라질 수 있습니다.
-- 라이선스 전문과 저작권 표시는 각 출처와 해당 버전의 배포 패키지에 있습니다.
+- 각 구성요소(`scipy`, `numba`, `llvmlite`, `numpy`, `librosa`, `matplotlib`, `soundfile`, `audioread`, `midiutil`, `soxr` 및 하위 의존성)의 실제 라이선스 전문과 저작권 고지는 빌드 시점의 가상환경 메타데이터(`*.dist-info`)에서 `scripts/collect_licenses.py`로 수집해 릴리스 자산 `THIRD_PARTY_LICENSES_FULL.txt`(및 실행 파일 동봉)로 함께 배포합니다.
 
 ## 1. 실행 환경
 
