@@ -6,6 +6,7 @@
 분석 로직은 analyze.py 를 그대로 사용한다 (GUI는 껍데기).
 """
 
+import collections
 import contextlib
 import io
 import os
@@ -17,7 +18,6 @@ import tempfile
 import threading
 import traceback
 import webbrowser
-from urllib.parse import urlsplit
 
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -39,24 +39,38 @@ AUDIO_FILETYPES = [
 ]
 
 OFFCUT_URL = "https://www.offcut.dev/?utm_source=ssakssak_chord&utm_medium=app_banner"
+ALLOWED_OFFCUT_URLS = frozenset({
+    OFFCUT_URL,
+    "https://www.offcut.dev",
+    "https://www.offcut.dev/",
+})
 RELEASES_URL = ssak_update.manual_release_url("ssakssak-chord-analyzer")
+_RELEASE_URL_RE = re.compile(
+    r"^https://github\.com/gyqls051-arch/ssakssak-chord-analyzer/releases"
+    r"(?:/(?:latest|tag/v[0-9]+(?:\.[0-9]+){2}))?$"
+)
 
 DONE = object()  # 작업 완료 신호
 
 
 # --- 외부 주소 ---
 
+def _has_unsafe_url_chars(url) -> bool:
+    return not isinstance(url, str) or "\\" in url or any(c.isspace() or ord(c) < 32 for c in url)
+
+
+def is_allowed_release_url(url) -> bool:
+    """이 앱의 공식 GitHub 릴리스 페이지 주소만 허용한다."""
+    if _has_unsafe_url_chars(url):
+        return False
+    return url == RELEASES_URL or bool(_RELEASE_URL_RE.fullmatch(url))
+
+
 def is_allowed_url(url) -> bool:
-    """앱이 여는 주소는 OFFCUT 공식 사이트와 이 앱의 공식 릴리스 페이지뿐이다."""
-    if not isinstance(url, str) or "\\" in url or any(c.isspace() or ord(c) < 32 for c in url):
+    """앱이 여는 주소는 OFFCUT 공식 사이트(고정 경로/utm)와 이 앱의 공식 릴리스 페이지뿐이다."""
+    if _has_unsafe_url_chars(url):
         return False
-    if url == RELEASES_URL:
-        return True
-    try:
-        p = urlsplit(url)
-    except ValueError:
-        return False
-    return p.scheme == "https" and p.netloc == "www.offcut.dev"
+    return url in ALLOWED_OFFCUT_URLS or is_allowed_release_url(url)
 
 
 def open_url(url) -> bool:
@@ -145,6 +159,89 @@ class AnalysisCancelled(BaseException):
     """analyze 내부의 `except Exception`에 먹히지 않도록 BaseException을 쓴다."""
 
 
+class _ThreadStreamProxy(io.TextIOBase):
+    """등록된 워커 스레드의 출력만 대상 스트림으로 보내고 타 스레드는 원래 스트림으로 흘린다."""
+
+    def __init__(self, fallback):
+        self._fallback = fallback
+        self._targets = {}
+        self._lock = threading.Lock()
+
+    def push_target(self, tid: int, stream):
+        with self._lock:
+            self._targets.setdefault(tid, []).append(stream)
+
+    def pop_target(self, tid: int):
+        with self._lock:
+            stack = self._targets.get(tid)
+            if stack:
+                stack.pop()
+                if not stack:
+                    del self._targets[tid]
+
+    def _current(self):
+        with self._lock:
+            stack = self._targets.get(threading.get_ident())
+            return stack[-1] if stack else self._fallback
+
+    def write(self, s):
+        target = self._current()
+        return target.write(s) if target is not None else len(s)
+
+    def flush(self):
+        target = self._current()
+        if target is not None and hasattr(target, "flush"):
+            target.flush()
+
+    def isatty(self):
+        target = self._current()
+        return target.isatty() if target is not None and hasattr(target, "isatty") else False
+
+    @property
+    def encoding(self):
+        target = self._current()
+        return getattr(target, "encoding", "utf-8") if target is not None else "utf-8"
+
+
+_REDIRECT_LOCK = threading.Lock()
+_REDIRECT_DEPTH = 0
+_STDOUT_PROXY = None
+_STDERR_PROXY = None
+_ORIG_STDOUT = None
+_ORIG_STDERR = None
+
+
+@contextlib.contextmanager
+def _capture_thread_output(stream):
+    """현재 스레드의 stdout/stderr만 stream으로 캡처해 타 스레드 출력 혼입을 막는다."""
+    global _REDIRECT_DEPTH, _STDOUT_PROXY, _STDERR_PROXY, _ORIG_STDOUT, _ORIG_STDERR
+    tid = threading.get_ident()
+    with _REDIRECT_LOCK:
+        if _REDIRECT_DEPTH == 0:
+            _ORIG_STDOUT, _ORIG_STDERR = sys.stdout, sys.stderr
+            _STDOUT_PROXY = _ThreadStreamProxy(_ORIG_STDOUT)
+            _STDERR_PROXY = _ThreadStreamProxy(_ORIG_STDERR)
+            sys.stdout, sys.stderr = _STDOUT_PROXY, _STDERR_PROXY
+        _REDIRECT_DEPTH += 1
+        stdout_proxy, stderr_proxy = _STDOUT_PROXY, _STDERR_PROXY
+        stdout_proxy.push_target(tid, stream)
+        stderr_proxy.push_target(tid, stream)
+    try:
+        yield stream
+    finally:
+        with _REDIRECT_LOCK:
+            stdout_proxy.pop_target(tid)
+            stderr_proxy.pop_target(tid)
+            _REDIRECT_DEPTH -= 1
+            if _REDIRECT_DEPTH == 0:
+                if sys.stdout is stdout_proxy:
+                    sys.stdout = _ORIG_STDOUT
+                if sys.stderr is stderr_proxy:
+                    sys.stderr = _ORIG_STDERR
+                _STDOUT_PROXY = _STDERR_PROXY = None
+                _ORIG_STDOUT = _ORIG_STDERR = None
+
+
 class QueueWriter(io.TextIOBase):
     """print 출력을 GUI 큐로 보내는 스트림. 중단 요청은 다음 출력 시점에 반영된다."""
 
@@ -155,7 +252,9 @@ class QueueWriter(io.TextIOBase):
         self.error = ""
 
     def write(self, s):
-        if self.cancel is not None and self.cancel.is_set() and threading.get_ident() == self.owner:
+        if threading.get_ident() != self.owner:
+            return len(s)
+        if self.cancel is not None and self.cancel.is_set():
             raise AnalysisCancelled()
         if s:
             if "[오류]" in s:
@@ -172,7 +271,7 @@ def run_analysis(path: str, q: queue.Queue, result: dict, use_sevenths: bool,
     """
     writer = QueueWriter(q, cancel)
     try:
-        with contextlib.redirect_stdout(writer), contextlib.redirect_stderr(writer):
+        with _capture_thread_output(writer):
             result.update(analyze.analyze(input_path=path, output_path=None,
                                           use_sevenths=use_sevenths))
     except AnalysisCancelled:
@@ -214,7 +313,14 @@ def shorten_middle(text: str, limit: int = 60) -> str:
     return text[:head] + "…" + text[-(limit - head - 1):]
 
 
+def _estimate_lines(text: str, width: int = 48) -> int:
+    return sum(max(1, (len(line) + width - 1) // width) for line in text.splitlines()) or 1
+
+
 class App:
+    MAX_DIALOG_BODY_LINES = 12
+    SCROLL_BODY_THRESHOLD = 8
+
     def __init__(self, root: tk.Tk):
         self.root = root
         self.q = queue.Queue()
@@ -223,6 +329,9 @@ class App:
         self.last_input = None
         self.last_saved = None
         self.result = {}  # 워커가 채우는 분석 결과 (segments)
+        self._result_id = 0
+        self._active_dialog = None
+        self._dialog_queue = collections.deque()
         self._cancel = threading.Event()
         self._closed = False
 
@@ -342,59 +451,117 @@ class App:
         return self.running or self.exporting
 
     def dialog(self, title, heading, body, buttons, detail="", on_close=None):
-        """구체적인 동사 버튼을 쓰는 안내창. 큐 처리를 막지 않도록 기다리지 않고 바로 돌아온다.
+        """구체적인 동사 버튼을 쓰는 안내창. 열려 있는 모달이 있으면 닫힌 뒤 순차 표시한다.
 
         buttons: [(문구, 콜백 또는 None), ...] — 첫 버튼이 기본(Enter), Esc/X는 on_close.
         """
+        if self._closed:
+            return None
+        spec = (title, heading, body, buttons, detail, on_close)
+        if getattr(self, "_active_dialog", None) is not None:
+            self._dialog_queue.append(spec)
+            return None
+        return self._open_dialog(*spec)
+
+    def _open_dialog(self, title, heading, body, buttons, detail="", on_close=None):
         win = tk.Toplevel(self.root)
-        win.withdraw()
-        win.title(title)
-        win.transient(self.root)
-        win.resizable(False, False)
-        wrap = self.px(440)
-        frame = ttk.Frame(win, padding=16)
-        frame.pack(fill="both", expand=True)
-        ttk.Label(frame, text=heading, font=("Malgun Gothic", 11, "bold"),
-                  wraplength=wrap, justify="left").pack(anchor="w")
-        ttk.Label(frame, text=body, wraplength=wrap, justify="left").pack(anchor="w", pady=(8, 0))
+        self._active_dialog = win
+        try:
+            win.withdraw()
+            win.title(title)
+            win.transient(self.root)
+            win.resizable(False, False)
+            wrap = self.px(440)
+            frame = ttk.Frame(win, padding=16)
+            frame.pack(fill="both", expand=True)
+            ttk.Label(frame, text=heading, font=("Malgun Gothic", 11, "bold"),
+                      wraplength=wrap, justify="left").pack(anchor="w")
 
-        def close(callback=None):
-            win.grab_release()
-            win.destroy()
-            if callback:
-                callback()
+            closed = False
 
-        row = ttk.Frame(frame)
-        row.pack(side="bottom", fill="x", pady=(16, 0))
-        if detail:
-            box = ScrolledText(frame, height=8, width=50, wrap="word", font=("Consolas", 9))
-            box.insert("1.0", detail)
-            box.config(state="disabled")
+            def close(callback=None):
+                nonlocal closed
+                if closed:
+                    return
+                closed = True
+                try:
+                    win.grab_release()
+                except tk.TclError:
+                    pass
+                try:
+                    win.destroy()
+                except tk.TclError:
+                    pass
+                if self._active_dialog is win:
+                    self._active_dialog = None
+                if callback:
+                    callback()
+                self._show_next_dialog()
 
-            def toggle():
-                if box.frame.winfo_manager():  # ScrolledText의 pack은 바깥 frame에 걸린다
-                    box.pack_forget()
-                    more.config(text="자세히 보기")
-                else:
-                    box.pack(fill="both", expand=True, pady=(12, 0))
-                    more.config(text="자세히 닫기")
-            more = ttk.Button(row, text="자세히 보기", command=toggle)
-            more.pack(side="left")
-        for label, callback in reversed(buttons):
-            btn = ttk.Button(row, text=label, command=lambda cb=callback: close(cb))
-            btn.bind("<Return>", lambda e: e.widget.invoke())
-            btn.pack(side="right", padx=(6, 0))
-        btn.focus_set()  # 마지막에 만든 것이 첫 버튼
-        win.bind("<Escape>", lambda e: close(on_close))
-        win.protocol("WM_DELETE_WINDOW", lambda: close(on_close))
+            # 하단 버튼 바를 본문보다 먼저 배치해 긴 본문에도 버튼이 밀려나지 않게 한다
+            row = ttk.Frame(frame)
+            row.pack(side="bottom", fill="x", pady=(16, 0))
 
-        win.update_idletasks()
-        x = self.root.winfo_rootx() + (self.root.winfo_width() - win.winfo_reqwidth()) // 2
-        y = self.root.winfo_rooty() + (self.root.winfo_height() - win.winfo_reqheight()) // 3
-        win.geometry(f"+{x}+{y}")
-        win.deiconify()
-        win.grab_set()
-        return win
+            est_lines = _estimate_lines(body)
+            if est_lines > self.SCROLL_BODY_THRESHOLD:
+                body_box = ScrolledText(frame, height=min(self.MAX_DIALOG_BODY_LINES, est_lines),
+                                        width=52, wrap="word", font=("Malgun Gothic", 9))
+                body_box.insert("1.0", body)
+                body_box.config(state="disabled")
+                body_box.pack(fill="both", expand=True, pady=(8, 0))
+            else:
+                ttk.Label(frame, text=body, wraplength=wrap, justify="left").pack(anchor="w", pady=(8, 0))
+
+            if detail:
+                box = ScrolledText(frame, height=8, width=50, wrap="word", font=("Consolas", 9))
+                box.insert("1.0", detail)
+                box.config(state="disabled")
+
+                def toggle():
+                    if box.frame.winfo_manager():  # ScrolledText의 pack은 바깥 frame에 걸린다
+                        box.pack_forget()
+                        more.config(text="자세히 보기")
+                    else:
+                        box.pack(fill="both", expand=True, pady=(12, 0))
+                        more.config(text="자세히 닫기")
+                more = ttk.Button(row, text="자세히 보기", command=toggle)
+                more.pack(side="left")
+
+            btn = None
+            for label, callback in reversed(buttons):
+                btn = ttk.Button(row, text=label, command=lambda cb=callback: close(cb))
+                btn.bind("<Return>", lambda e: e.widget.invoke())
+                btn.pack(side="right", padx=(6, 0))
+            if btn is not None:
+                btn.focus_set()  # 마지막에 만든 것이 첫 버튼
+            win.bind("<Escape>", lambda e: close(on_close))
+            win.protocol("WM_DELETE_WINDOW", lambda: close(on_close))
+
+            win.update_idletasks()
+            x = max(0, self.root.winfo_rootx() + (self.root.winfo_width() - win.winfo_reqwidth()) // 2)
+            y = max(0, self.root.winfo_rooty() + (self.root.winfo_height() - win.winfo_reqheight()) // 3)
+            win.geometry(f"+{x}+{y}")
+            win.deiconify()
+            win.grab_set()
+            return win
+        except Exception:
+            if self._active_dialog is win:
+                self._active_dialog = None
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+            raise
+
+    def _show_next_dialog(self):
+        if self._closed or getattr(self, "_active_dialog", None) is not None:
+            return
+        q = getattr(self, "_dialog_queue", None)
+        if q:
+            self._open_dialog(*q.popleft())
+            return
+        if not self.busy:
+            self._show_pending_update()
 
     def visit(self, url: str):
         if not open_url(url):
@@ -416,6 +583,9 @@ class App:
         self._cancel.set()
         self._update_client.cancel()  # 받아 둔 업데이트 파일 정리
         self._closed = True
+        if getattr(self, "_dialog_queue", None):
+            self._dialog_queue.clear()
+        self._active_dialog = None
         self.root.destroy()
 
     # --- UI 동작 ---
@@ -431,6 +601,7 @@ class App:
     def set_file(self, path: str):
         """파일을 선택만 해두고, 분석은 [분석 시작] 버튼을 눌러야 실행."""
         self.last_input = path
+        self._result_id = getattr(self, "_result_id", 0) + 1
         self.path_var.set(shorten_middle(path))
         self.result.clear()
         self.refresh_buttons()
@@ -457,6 +628,7 @@ class App:
     def start(self, path: str):
         self.running = True
         self._cancel.clear()
+        self._result_id = getattr(self, "_result_id", 0) + 1
         self.result.clear()
         self.refresh_buttons()
         self.folder_btn.pack_forget()
@@ -525,13 +697,20 @@ class App:
 
     # --- 내보내기 (사용자가 버튼을 눌렀을 때만 파일 생성) ---
 
-    def _ask_save_path(self, title, ext, filetypes):
+    def _ask_save_path(self, title, ext, filetypes, source_path=None, initial_path=None):
         """저장 위치를 물어본다. 기본값: 음원 폴더 / 음원이름_chords.<ext> (덮어쓰기는 OS 창이 확인)"""
-        base = os.path.splitext(os.path.basename(self.last_input))[0]
+        if initial_path:
+            initialdir = os.path.dirname(os.path.abspath(initial_path))
+            initialfile = os.path.basename(initial_path)
+        else:
+            src = source_path or self.last_input
+            base = os.path.splitext(os.path.basename(src))[0]
+            initialdir = os.path.dirname(os.path.abspath(src))
+            initialfile = f"{base}_chords{ext}"
         return filedialog.asksaveasfilename(
             title=title,
-            initialdir=os.path.dirname(os.path.abspath(self.last_input)),
-            initialfile=f"{base}_chords{ext}",
+            initialdir=initialdir,
+            initialfile=initialfile,
             defaultextension=ext,
             filetypes=filetypes,
         )
@@ -539,15 +718,17 @@ class App:
     def export_doc(self):
         lines = self.result.get("report_lines")
         if lines:
+            snapshot_lines = list(lines)
             self._export("문서", ".txt", [("텍스트 파일", "*.txt")],
-                         lambda path: analyze.write_report(lines, path))
+                         lambda path: analyze.write_report(snapshot_lines, path))
 
     def export_image(self):
         segments = self.result.get("segments")
         if segments:
+            snapshot_segments = list(segments)
             duration, source = self.result["duration"], self.last_input
             self._export("이미지", ".png", [("PNG 이미지", "*.png")],
-                         lambda path: analyze.save_visualization(segments, duration, source, path))
+                         lambda path: analyze.save_visualization(snapshot_segments, duration, source, path))
 
     def export_midi(self):
         segments = self.result.get("segments")
@@ -558,16 +739,24 @@ class App:
                         "모든 구간이 무화음(N.C.)으로 분석됐습니다. 화음이 더 또렷한 음원으로 시도해 주세요.",
                         [("닫기", None)])
             return
+        snapshot_segments = list(segments)
         tempo = self.result.get("tempo", 0)
         self._export("MIDI", ".mid", [("MIDI 파일", "*.mid")],
-                     lambda path: analyze.save_midi(segments, path, tempo_bpm=tempo))
+                     lambda path: analyze.save_midi(snapshot_segments, path, tempo_bpm=tempo))
 
-    def _export(self, label, ext, filetypes, save):
+    def _export(self, label, ext, filetypes, save, source_path=None, initial_path=None, snapshot=None):
         if self.busy or self._update_installing:
             return
-        path = self._ask_save_path(f"{label} 저장", ext, filetypes)
+        if snapshot is None:
+            snapshot = {
+                "input": source_path if source_path is not None else self.last_input,
+                "result_id": getattr(self, "_result_id", 0),
+                "had_segments": bool(self.result.get("segments")),
+            }
+        path = self._ask_save_path(f"{label} 저장", ext, filetypes, snapshot["input"], initial_path)
         if not path:
             return
+        attempt_snapshot = {**snapshot, "path": path}
         self.exporting = True
         self.refresh_buttons()
         self.folder_btn.pack_forget()
@@ -576,14 +765,40 @@ class App:
         def work():  # 그림 그리기는 몇 초 걸릴 수 있어 화면 스레드 밖에서 한다
             log = io.StringIO()
             try:
-                with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
+                with _capture_thread_output(log):
                     ok = save(path)
                 detail = "" if ok else (log.getvalue().strip() or "저장 함수가 실패를 돌려줬습니다.")
             except Exception:
                 detail = traceback.format_exc()
-            self.q.put(lambda: self._export_done(label, path, detail,
-                                                 lambda: self._export(label, ext, filetypes, save)))
+            self.q.put(lambda: self._export_done(
+                label, path, detail,
+                lambda: self._retry_export(attempt_snapshot, label, ext, filetypes, save),
+            ))
         threading.Thread(target=work, daemon=True).start()
+
+    def _retry_export(self, snapshot, label, ext, filetypes, save):
+        """실패 시점의 곡·분석 결과와 현재 상태가 같을 때만 다시 저장한다."""
+        current_id = getattr(self, "_result_id", 0)
+        same_song = (
+            self.last_input == snapshot["input"]
+            and current_id == snapshot["result_id"]
+            and (not snapshot["had_segments"] or bool(self.result.get("segments")))
+        )
+        if not same_song:
+            name = shorten_middle(os.path.basename(snapshot["input"] or ""), 40) or "이전 곡"
+            self.status_var.set("선택된 곡이나 분석 결과가 바뀌어 이전 저장 재시도를 취소했습니다")
+            self.dialog(
+                "다시 저장할 수 없습니다",
+                "현재 선택된 곡이 바뀌었습니다",
+                f"저장에 실패했던 '{name}'의 분석 결과가 현재 화면의 곡과 달라 재시도를 취소했습니다.\n\n"
+                "현재 곡을 저장하려면 상단의 내보내기 버튼을 다시 눌러 주세요.",
+                [("닫기", None)],
+            )
+            return
+        self._export(label, ext, filetypes, save,
+                     source_path=snapshot["input"],
+                     initial_path=snapshot.get("path"),
+                     snapshot=snapshot)
 
     def _export_done(self, label, path, detail, retry):
         self.exporting = False
@@ -633,6 +848,8 @@ class App:
         self._start_update_check()
 
     def _show_pending_update(self):
+        if self.busy or getattr(self, "_active_dialog", None) is not None:
+            return
         d, self._pending_update = self._pending_update, None
         if d:
             self._on_update_result(d)
@@ -646,7 +863,7 @@ class App:
             return
         if kind == "install_error":
             self._update_installing = False
-        if self.busy and kind != "uptodate" and (kind != "error" or requested):
+        if (self.busy or getattr(self, "_active_dialog", None) is not None) and kind != "uptodate" and (kind != "error" or requested):
             self._pending_update = d
             return
         self._update_requested = False
@@ -691,8 +908,8 @@ class App:
             parts.append(note)
         buttons = []
         url = d.get("manual_url")
-        if is_allowed_url(url):
-            buttons.append(("공식 릴리스 페이지 열기", lambda: self.visit(url)))
+        if is_allowed_release_url(url):
+            buttons.append(("공식 릴리스 페이지 열기", lambda u=url: self.visit(u)))
         if retry:
             buttons.append(("다시 시도", self.check_updates))
         buttons.append(("닫기", None))

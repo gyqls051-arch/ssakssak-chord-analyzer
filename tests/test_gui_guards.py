@@ -1,4 +1,5 @@
 """librosa 없이 도는 화면·업데이트·배포 설정 테스트. 창을 띄우거나 네트워크에 접속하지 않는다."""
+import collections
 import io
 import os
 from pathlib import Path
@@ -43,11 +44,15 @@ def make_app(running=False):
     app.q, app._update_results = queue.Queue(), queue.Queue()
     app.running, app.exporting, app._closed = running, False, False
     app.result, app.last_input, app.last_saved = {}, "C:/음악/노래.mp3", None
+    app._result_id = 0
+    app._active_dialog = None
+    app._dialog_queue = collections.deque()
     app._cancel = threading.Event()
     app._update_installing = app._update_requested = False
     app._pending_update = None
     app._update_client = mock.Mock()
-    app.status_var, app.progress = Var(), {}
+    app.status_var, app.path_var, app.progress = Var(), Var(), {}
+    app.scale = 1.0
     for name in ("open_btn", "analyze_btn", "cancel_btn", "doc_btn", "image_btn", "midi_btn",
                  "folder_btn", "update_btn"):
         setattr(app, name, mock.Mock())
@@ -100,16 +105,42 @@ class SingleInstanceTest(unittest.TestCase):
 
 class UrlTest(unittest.TestCase):
     def test_allowed(self):
-        for url in (RELEASES, gui.OFFCUT_URL, "https://www.offcut.dev"):
+        for url in (
+            RELEASES,
+            "https://github.com/gyqls051-arch/ssakssak-chord-analyzer/releases",
+            "https://github.com/gyqls051-arch/ssakssak-chord-analyzer/releases/tag/v1.0.2",
+            gui.OFFCUT_URL,
+            "https://www.offcut.dev",
+            "https://www.offcut.dev/",
+        ):
             self.assertTrue(gui.is_allowed_url(url), url)
 
     def test_rejected(self):
         for url in (None, "", "http://www.offcut.dev/", "https://offcut.dev.evil.com/",
                     "https://www.offcut.dev@evil.com/", "https://www.offcut.dev:444/",
                     "https://www.offcut.dev\\@evil.com/", "https://www.offcut.dev/\n",
+                    "https://www.offcut.dev/arbitrary", "https://www.offcut.dev/?utm_source=evil",
+                    "https://www.offcut.dev/#frag",
                     "javascript:alert(1)", "file:///C:/Windows", "https://github.com/evil/x/releases/latest",
-                    RELEASES + "/../../evil", "https://[bad"):
+                    "https://github.com/gyqls051-arch/other-repo/releases/latest",
+                    RELEASES + "?x=1", RELEASES + "/../../evil", "https://[bad"):
             self.assertFalse(gui.is_allowed_url(url), url)
+
+    def test_release_url_is_strictly_scoped(self):
+        self.assertTrue(gui.is_allowed_release_url(RELEASES))
+        self.assertTrue(gui.is_allowed_release_url(
+            "https://github.com/gyqls051-arch/ssakssak-chord-analyzer/releases"))
+        self.assertTrue(gui.is_allowed_release_url(
+            "https://github.com/gyqls051-arch/ssakssak-chord-analyzer/releases/tag/v1.2.3"))
+        for bad in (gui.OFFCUT_URL, "https://www.offcut.dev",
+                    "https://github.com/gyqls051-arch/other/releases/latest",
+                    RELEASES + "/../issues"):
+            self.assertFalse(gui.is_allowed_release_url(bad), bad)
+
+    def test_manual_dialog_rejects_offcut_as_release_url(self):
+        app = make_app()
+        app._on_update_result({"kind": "manual_update", "message": "m", "manual_url": gui.OFFCUT_URL})
+        self.assertEqual(labels(app), ["닫기"])
 
     def test_open_url_never_passes_rejected_address_to_browser(self):
         with mock.patch.object(gui.webbrowser, "open", return_value=True) as browser:
@@ -283,6 +314,297 @@ class StateTest(unittest.TestCase):
         self.assertTrue(gui.shorten_middle(text, 80).endswith("/끝.mp3"))
         self.assertEqual(gui.shorten_middle("짧음"), "짧음")
 
+    def test_export_retry_refuses_when_song_changed(self):
+        app = make_app()
+        app.last_input = "C:/음악/노래A.mp3"
+        app.result = {"segments": [("C", 0, 1)], "report_lines": ["A 코드"]}
+        ask = mock.Mock(return_value="D:/out/노래A_chords.txt")
+        app._ask_save_path = ask
+        saved = []
+
+        def fail_save(path):
+            saved.append(path)
+            return False
+
+        app._export("문서", ".txt", [], fail_save)
+        app.q.get(timeout=5)()
+        self.assertEqual(len(saved), 1)
+        retry = dict(app.dialog.call_args.args[3])["다시 저장하기"]
+        app.dialog.reset_mock()
+
+        # 다른 곡으로 바뀐 뒤 이전 실패 창의 재시도를 누르면 거부·안내한다
+        app.set_file("C:/음악/노래B.mp3")
+        retry()
+        self.assertEqual(ask.call_count, 1)
+        self.assertEqual(len(saved), 1)
+        self.assertIn("바뀌어", app.status_var.value)
+        self.assertEqual(app.dialog.call_args.args[0], "다시 저장할 수 없습니다")
+        self.assertIn("노래A.mp3", app.dialog.call_args.args[2])
+
+    def test_export_retry_refuses_when_same_song_reanalyzed(self):
+        app = make_app()
+        app.last_input = "C:/음악/노래A.mp3"
+        app.result = {"segments": [("C", 0, 1)], "report_lines": ["A 코드"]}
+        ask = mock.Mock(return_value="D:/out/노래A_chords.txt")
+        app._ask_save_path = ask
+
+        app._export("문서", ".txt", [], lambda path: False)
+        app.q.get(timeout=5)()
+        retry = dict(app.dialog.call_args.args[3])["다시 저장하기"]
+        app.dialog.reset_mock()
+
+        # 같은 파일이라도 새로 분석(result_id 변경)되면 이전 결과 재시도를 막는다
+        app._result_id += 1
+        app.result = {"segments": [("Am", 0, 1)], "report_lines": ["새 분석"]}
+        retry()
+        self.assertEqual(ask.call_count, 1)
+        self.assertEqual(app.dialog.call_args.args[0], "다시 저장할 수 없습니다")
+
+    def test_export_retry_uses_failed_snapshot_when_unchanged(self):
+        app = make_app()
+        app.last_input = "C:/음악/노래A.mp3"
+        app.result = {"segments": [("C", 0, 1)], "report_lines": ["원본"]}
+        ask_calls = []
+
+        def fake_ask(title, ext, filetypes, source_path=None, initial_path=None):
+            ask_calls.append((source_path, initial_path))
+            return "D:/out/first.txt" if len(ask_calls) == 1 else "D:/out/second.txt"
+
+        app._ask_save_path = fake_ask
+        written = []
+        fake_analyze.write_report = lambda lines, path: (written.append((list(lines), path)), len(written) > 1)[1]
+
+        app.export_doc()
+        app.q.get(timeout=5)()
+        retry = dict(app.dialog.call_args.args[3])["다시 저장하기"]
+        # 원본 list가 바뀌어도 스냅샷을 유지한다
+        app.result["report_lines"].append("변조")
+        retry()
+        app.q.get(timeout=5)()
+
+        self.assertEqual(ask_calls[0], ("C:/음악/노래A.mp3", None))
+        self.assertEqual(ask_calls[1], ("C:/음악/노래A.mp3", "D:/out/first.txt"))
+        self.assertEqual(written[1], (["원본"], "D:/out/second.txt"))
+
+    def test_worker_output_capture_isolates_other_threads(self):
+        entered = threading.Event()
+        release = threading.Event()
+        sibling_out = io.StringIO()
+        sibling_err = io.StringIO()
+        sibling_done = threading.Event()
+
+        def worker_fn(**_):
+            print("[1/6] 워커 시작")
+            entered.set()
+            release.wait(5)
+            print("[오류] 워커 오류", file=sys.stderr)
+            sys.exit(1)
+
+        def sibling_fn():
+            entered.wait(5)
+            print("타스레드 출력")
+            print("[오류] 타스레드 오류", file=sys.stderr)
+            release.set()
+            sibling_done.set()
+
+        q, result = queue.Queue(), {}
+        fake_analyze.analyze = worker_fn
+        with mock.patch("sys.stdout", sibling_out), mock.patch("sys.stderr", sibling_err):
+            w = threading.Thread(target=gui.run_analysis, args=("노래.mp3", q, result, True))
+            s = threading.Thread(target=sibling_fn)
+            w.start()
+            s.start()
+            w.join(5)
+            s.join(5)
+
+        items = [x for x in q.queue if isinstance(x, str)]
+        joined = "".join(items)
+        self.assertIn("워커 시작", joined)
+        self.assertNotIn("타스레드 출력", joined)
+        self.assertNotIn("타스레드 오류", joined)
+        self.assertEqual(result["error"], "[오류] 워커 오류")
+        self.assertIn("타스레드 출력", sibling_out.getvalue())
+        self.assertIn("타스레드 오류", sibling_err.getvalue())
+
+    def test_export_capture_isolates_other_threads(self):
+        app = make_app()
+        app._ask_save_path = lambda *a: "C:/out/노래.txt"
+        entered = threading.Event()
+        release = threading.Event()
+        other_out = io.StringIO()
+
+        def failing_save(path):
+            entered.set()
+            release.wait(5)
+            print("저장 실패 원인")
+            return False
+
+        def other_thread():
+            entered.wait(5)
+            print("남의 스레드 로그")
+            release.set()
+
+        with mock.patch("sys.stdout", other_out):
+            app._export("문서", ".txt", [], failing_save)
+            t = threading.Thread(target=other_thread)
+            t.start()
+            app.q.get(timeout=5)()
+            t.join(5)
+
+        detail = app.dialog.call_args.kwargs["detail"]
+        self.assertIn("저장 실패 원인", detail)
+        self.assertNotIn("남의 스레드 로그", detail)
+        self.assertIn("남의 스레드 로그", other_out.getvalue())
+
+
+class FakeWidget:
+    def __init__(self, master=None, **kwargs):
+        self.master = master
+        self.kwargs = kwargs
+        self.packed = []
+        self.inserted = []
+        self.state = kwargs.get("state")
+        self.bindings = {}
+        self.protocols = {}
+        self.grabbed = False
+        self.released = False
+        self.destroyed = False
+        self.title_text = ""
+
+    def withdraw(self): pass
+    def title(self, text): self.title_text = text
+    def transient(self, root): pass
+    def resizable(self, w, h): pass
+    def pack(self, **kwargs): self.packed.append(kwargs)
+    def pack_forget(self): pass
+    def bind(self, ev, fn): self.bindings[ev] = fn
+    def protocol(self, name, fn): self.protocols[name] = fn
+    def focus_set(self): pass
+    def update_idletasks(self): pass
+    def winfo_reqwidth(self): return 300
+    def winfo_reqheight(self): return 200
+    def geometry(self, spec): self.geometry_spec = spec
+    def deiconify(self): pass
+    def grab_set(self): self.grabbed = True
+    def grab_release(self): self.released = True
+    def destroy(self): self.destroyed = True
+    def insert(self, idx, text): self.inserted.append(text)
+    def config(self, **kwargs): self.kwargs.update(kwargs)
+
+
+class ModalDialogTest(unittest.TestCase):
+    def _make_real_dialog_app(self):
+        app = make_app()
+        app.dialog = types.MethodType(gui.App.dialog, app)
+        app.root.winfo_rootx.return_value = 100
+        app.root.winfo_rooty.return_value = 100
+        app.root.winfo_width.return_value = 760
+        app.root.winfo_height.return_value = 560
+        return app
+
+    def test_modals_queue_without_grab_collision_and_flush_pending_update(self):
+        app = self._make_real_dialog_app()
+        windows = []
+        buttons_by_win = {}
+
+        def make_toplevel(root):
+            w = FakeWidget(root)
+            windows.append(w)
+            buttons_by_win[w] = {}
+            return w
+
+        def make_button(parent, **kwargs):
+            b = FakeWidget(parent, **kwargs)
+            # 현재 열린 창에 버튼 등록
+            if windows:
+                buttons_by_win[windows[-1]][kwargs.get("text")] = kwargs.get("command")
+            return b
+
+        with mock.patch.object(gui.tk, "Toplevel", side_effect=make_toplevel), \
+                mock.patch.object(gui.ttk, "Frame", side_effect=lambda *a, **kw: FakeWidget(*a, **kw)), \
+                mock.patch.object(gui.ttk, "Label", side_effect=lambda *a, **kw: FakeWidget(*a, **kw)), \
+                mock.patch.object(gui.ttk, "Button", side_effect=make_button), \
+                mock.patch.object(gui, "ScrolledText", side_effect=lambda *a, **kw: FakeWidget(*a, **kw)):
+            # 1) 저장 실패 창 표시
+            app._export_done("문서", "C:/out/a.txt", "disk full", lambda: None)
+            self.assertEqual(len(windows), 1)
+            self.assertEqual(windows[0].title_text, "저장 실패")
+            self.assertTrue(windows[0].grabbed)
+
+            # 2) 실패 창이 열려 있는 동안 업데이트 안내 + 추가 모달 도착 → grab을 뺏지 않고 대기
+            app._on_update_result({"kind": "manual_update", "latest": "2.0.0",
+                                   "message": "새 버전", "manual_url": RELEASES})
+            app.dialog("추가 알림", "두 번째 창", "내용", [("확인", None)])
+            self.assertEqual(len(windows), 1)
+            self.assertIs(app._active_dialog, windows[0])
+            self.assertIsNotNone(app._pending_update)
+            self.assertEqual(len(app._dialog_queue), 1)
+
+            # 3) 저장 실패 창 닫기 → 대기하던 두 번째 모달 순차 표시
+            buttons_by_win[windows[0]]["닫기"]()
+            self.assertTrue(windows[0].released)
+            self.assertTrue(windows[0].destroyed)
+            self.assertEqual(len(windows), 2)
+            self.assertEqual(windows[1].title_text, "추가 알림")
+            self.assertTrue(windows[1].grabbed)
+
+            # 4) 두 번째 모달 닫기 → 대기하던 업데이트 안내 안전하게 표시
+            buttons_by_win[windows[1]]["확인"]()
+            self.assertEqual(len(windows), 3)
+            self.assertEqual(windows[2].title_text, "새 버전 안내")
+            self.assertTrue(windows[2].grabbed)
+
+            # 5) 업데이트 안내 닫기 → 모든 모달 정리
+            buttons_by_win[windows[2]]["닫기"]()
+            self.assertIsNone(app._active_dialog)
+
+    def test_long_release_notes_uses_bounded_scrolled_text(self):
+        app = self._make_real_dialog_app()
+        scrolled_boxes = []
+        pack_order = []
+
+        def make_frame(*a, **kw):
+            w = FakeWidget(*a, **kw)
+            orig_pack = w.pack
+            def track_pack(**pkw):
+                pack_order.append(("frame", pkw))
+                orig_pack(**pkw)
+            w.pack = track_pack
+            return w
+
+        def make_scrolled(*a, **kw):
+            w = FakeWidget(*a, **kw)
+            scrolled_boxes.append(w)
+            orig_pack = w.pack
+            def track_pack(**pkw):
+                pack_order.append(("scrolled", pkw))
+                orig_pack(**pkw)
+            w.pack = track_pack
+            return w
+
+        long_notes = "\n".join(f"- 변경사항 {i}: 긴 설명 문장입니다." for i in range(40))
+        with mock.patch.object(gui.tk, "Toplevel", side_effect=lambda *a, **kw: FakeWidget(*a, **kw)), \
+                mock.patch.object(gui.ttk, "Frame", side_effect=make_frame), \
+                mock.patch.object(gui.ttk, "Label", side_effect=lambda *a, **kw: FakeWidget(*a, **kw)), \
+                mock.patch.object(gui.ttk, "Button", side_effect=lambda *a, **kw: FakeWidget(*a, **kw)), \
+                mock.patch.object(gui, "ScrolledText", side_effect=make_scrolled):
+            app._manual_dialog("새 버전 안내", "새 버전(v2.0.0)이 있습니다", {
+                "kind": "manual_update",
+                "message": "수동으로 받아 주세요.",
+                "release_notes": long_notes,
+                "manual_url": RELEASES,
+            })
+
+        self.assertEqual(len(scrolled_boxes), 1)
+        box = scrolled_boxes[0]
+        self.assertLessEqual(box.kwargs["height"], gui.App.MAX_DIALOG_BODY_LINES)
+        self.assertEqual(box.kwargs["state"], "disabled")
+        self.assertIn("변경사항 39", "".join(box.inserted))
+        # 하단 버튼 바(side='bottom')가 본문 ScrolledText보다 먼저 pack된다
+        bottom_idx = next(i for i, (kind, pkw) in enumerate(pack_order) if kind == "frame" and pkw.get("side") == "bottom")
+        body_idx = next(i for i, (kind, _) in enumerate(pack_order) if kind == "scrolled")
+        self.assertLess(bottom_idx, body_idx)
+
 
 class PackagingTest(unittest.TestCase):
     def requirements(self):
@@ -318,9 +640,16 @@ class PackagingTest(unittest.TestCase):
     def test_release_version_and_assets(self):
         workflow = read(".github/workflows/release.yml")
         self.assertIsNone(re.search(r'-Version\s+"?\d', workflow))
+        self.assertIn("scripts/collect_licenses.py", workflow)
+        self.assertIn('THIRD_PARTY_LICENSES_FULL.txt;.', workflow)
+        self.assertIn("THIRD_PARTY_LICENSES_FULL.txt", read("THIRD_PARTY_LICENSES.md"))
+        checksums = workflow.split("Write SHA256SUMS", 1)[1].split("- name:", 1)[0]
+        self.assertIn("THIRD_PARTY_LICENSES_FULL.txt", checksums)
         publish = workflow.split("gh release create", 1)[1].split("- name:", 1)[0]
-        for asset in ("SsakSsakChordAnalyzer.exe", "SHA256SUMS.txt", "LICENSE", "THIRD_PARTY_LICENSES.md", "README.md"):
+        for asset in ("SsakSsakChordAnalyzer.exe", "SHA256SUMS.txt", "LICENSE",
+                      "THIRD_PARTY_LICENSES.md", "THIRD_PARTY_LICENSES_FULL.txt", "README.md"):
             self.assertIn(asset, publish)
+        self.assertLess(workflow.index("scripts/collect_licenses.py"), workflow.index("pyinstaller --noconfirm"))
         self.assertLess(workflow.index("sign_release.ps1"), workflow.index("Write SHA256SUMS"))
 
     def test_version_files_agree(self):
