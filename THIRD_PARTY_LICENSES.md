@@ -1,6 +1,6 @@
 # 제3자 구성요소 고지 (Third-Party Licenses)
 
-싹싹김치 음원 코드 냠냠(`SsakSsakChordAnalyzer.exe`)은 **tkinter** 화면으로 만든 앱이며,
+싹싹곡분석(`SsakSsakChordAnalyzer.exe`)은 **tkinter** 화면으로 만든 앱이며,
 아래 오픈소스 구성요소를 포함합니다. 앱 자체의 이용 조건은 `LICENSE`를 따르고,
 각 구성요소에는 해당 라이선스가 우선합니다.
 
