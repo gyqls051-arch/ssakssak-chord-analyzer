@@ -33,6 +33,11 @@ for _stream in (sys.stdout, sys.stderr):
 
 SUPPORTED_EXTS = (".mp3", ".wav", ".flac", ".ogg")
 
+# 코드/비트 분석은 22050Hz면 충분하고(librosa 기본 분석 레이트),
+# 고차 하모닉이 크로마에 추가되지 않아 오히려 잡음이 줄 수 있다.
+# 네이티브 44.1/48kHz 대비 STFT·CQT·HPSS 비용이 절반으로 준다.
+ANALYSIS_SAMPLE_RATE = 22050
+
 # ---------------------------------------------------------------------------
 # 코드 템플릿
 # ---------------------------------------------------------------------------
@@ -237,8 +242,18 @@ def _track_beats_dp(onset_envelope: np.ndarray, bpm: float, frame_rate: float,
     return np.flatnonzero(beats)
 
 
-def compute_beat_frames(y: np.ndarray, sr: int, n_frames: int, hop_length: int = 512):
-    """비트 경계 프레임 인덱스와 BPM을 반환. 검출 실패 시 균등 그리드로 대체."""
+def compute_beat_frames(y: np.ndarray, sr: int, n_frames: int, hop_length: int = 512,
+                        out_sr: int = None):
+    """비트 경계 프레임 인덱스와 BPM을 반환. 검출 실패 시 균등 그리드로 대체.
+
+    y 는 원본(네이티브) 샘플레이트 신호여야 한다. 클릭/드럼 과도응답은 고역 에너지에
+    크게 의존하므로 다운샘플링 후에는 약해져 템포 옥타브 오류가 생길 수 있다.
+    out_sr 을 주면 반환 프레임 인덱스만 out_sr/hop_length 그리드(크로마 그리드)로
+    변환하고, 비트 추적 자체는 항상 네이티브 레이트에서 수행한다.
+    n_frames 와 반환 인덱스는 out_sr 그리드 기준이다.
+    """
+    if out_sr is None:
+        out_sr = sr
     onset_envelope = librosa.onset.onset_strength(
         y=y, sr=sr, hop_length=hop_length, aggregate=np.median
     )
@@ -261,10 +276,12 @@ def compute_beat_frames(y: np.ndarray, sr: int, n_frames: int, hop_length: int =
         or (len(beat_times) >= 2 and np.median(np.diff(beat_times)) > MAX_BEAT_INTERVAL)
     )
     if unreliable:
-        duration = librosa.frames_to_time(n_frames, sr=sr, hop_length=hop_length)
+        duration = librosa.frames_to_time(n_frames, sr=out_sr, hop_length=hop_length)
         grid_times = np.arange(0, duration, FALLBACK_GRID_SEC)
-        beat_frames = librosa.time_to_frames(grid_times, sr=sr, hop_length=hop_length)
+        beat_frames = librosa.time_to_frames(grid_times, sr=out_sr, hop_length=hop_length)
         tempo_val = 0.0
+    elif out_sr != sr:
+        beat_frames = librosa.time_to_frames(beat_times, sr=out_sr, hop_length=hop_length)
 
     boundaries = np.unique(np.clip(
         np.concatenate([[0], np.atleast_1d(beat_frames), [n_frames]]), 0, n_frames
@@ -528,6 +545,10 @@ def analyze(input_path: str, output_path: str = None, use_sevenths: bool = False
     try:
         y, sr = librosa.load(input_path, sr=None, mono=False)
         y = mixdown_mono(y, sr)
+        y_native, sr_native = y, sr
+        if sr > ANALYSIS_SAMPLE_RATE:
+            y = librosa.resample(y, orig_sr=sr, target_sr=ANALYSIS_SAMPLE_RATE)
+            sr = ANALYSIS_SAMPLE_RATE
     except Exception as e:
         print(f"[오류] 오디오 로드 실패: {e}", file=sys.stderr)
         sys.exit(1)
@@ -543,7 +564,7 @@ def analyze(input_path: str, output_path: str = None, use_sevenths: bool = False
     chroma = extract_enhanced_chroma(y, sr)
 
     print("[3/6] 비트/템포 감지 중...")
-    boundaries, tempo_val = compute_beat_frames(y, sr, chroma.shape[1])
+    boundaries, tempo_val = compute_beat_frames(y_native, sr_native, chroma.shape[1], out_sr=sr)
     boundary_times = librosa.frames_to_time(boundaries, sr=sr)
     if tempo_val <= 0:
         print(f"       비트 검출 실패 → {FALLBACK_GRID_SEC}초 간격 균등 그리드로 대체")
