@@ -511,13 +511,58 @@ def save_recent_analyses(path: str | os.PathLike[str], entries) -> list[dict]:
     size = len(head) + len(tail)
     for entry in _normalize_recent(entries):
         chunk = json.dumps(_serialize_recent_entry(entry), separators=(",", ":"))
-        size += len(chunk) + 2
-        if size > _MAX_RECENT_BYTES:
+        entry_size = len(chunk) + 2
+        if len(head) + len(tail) + entry_size > _MAX_RECENT_BYTES:
+            continue
+        if size + entry_size > _MAX_RECENT_BYTES:
             break
+        size += entry_size
         kept.append(entry)
         chunks.append(chunk)
     _atomic_write_text(pathlib.Path(path), head + ",\n".join(chunks) + tail)
     return kept
+
+
+class _RecentSaveWorker:
+    """최근 분석 목록의 디스크 쓰기를 순서대로 백그라운드에서 수행한다."""
+
+    def __init__(self, path, on_done):
+        self.path = path
+        self.on_done = on_done
+        self._queue = queue.Queue()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def submit(self, generation: int, entries) -> dict:
+        token = {
+            "done": threading.Event(),
+            "entries": list(entries),
+            "kept": None,
+            "error": None,
+            "ui_applied": False,
+        }
+        self._queue.put((generation, token))
+        return token
+
+    def _loop(self):
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            generation, token = item
+            try:
+                token["kept"] = save_recent_analyses(self.path, token["entries"])
+            except OSError as exc:
+                token["error"] = exc
+            token["done"].set()
+            try:
+                self.on_done(generation, token)
+            except Exception:
+                pass
+
+    def close(self, timeout: float = 1.5):
+        self._queue.put(None)
+        self._thread.join(timeout)
 
 
 def build_recent_entry(path: str, result: dict, use_sevenths: bool,
@@ -1090,6 +1135,8 @@ class App:
         self._ipc_server = None
         self._last_update_info = None
         self._poll_after_id = None
+        self._recent_save_worker = None
+        self._recent_save_generation = 0
 
         root.title("음원 코드/조성 분석기")
         self.scale = max(1.0, root.winfo_fpixels("1i") / 96)
@@ -1466,16 +1513,84 @@ class App:
         )
         return True
 
+    def _queue_recent_save_result(self, generation: int, token: dict):
+        try:
+            self.q.put(lambda: self._complete_recent_save(generation, token))
+        except Exception:
+            pass
+
+    def _get_recent_save_worker(self):
+        if self._recent_save_worker is None:
+            self._recent_save_worker = _RecentSaveWorker(
+                self._recent_path, self._queue_recent_save_result
+            )
+        return self._recent_save_worker
+
+    def _apply_recent_save_result(self, generation: int, token: dict) -> str:
+        if token["ui_applied"] or generation != self._recent_save_generation:
+            return ""
+        token["ui_applied"] = True
+        entries = token["entries"]
+        if token["error"] is not None:
+            if token.get("restore_on_error"):
+                self._recent = token["fallback_entries"]
+            else:
+                self._recent = entries
+            note = token.get("error_status") or "최근 분석 목록을 저장하지 못해 이번 실행 동안만 남습니다"
+        else:
+            kept = token["kept"] or []
+            self._recent = kept
+            dropped = len(entries) - len(kept)
+            new_path = token.get("new_path")
+            new_missing = bool(new_path) and not any(e.get("path") == new_path for e in kept)
+            if new_missing:
+                note = "이번 분석 결과가 너무 커서 최근 분석 목록에 저장하지 못했습니다"
+            elif dropped:
+                note = f"최근 분석 목록이 너무 커서 오래된 {dropped}개를 뺐습니다"
+            else:
+                note = ""
+        self._refresh_recent_combo()
+        return note
+
+    def _complete_recent_save(self, generation: int, token: dict):
+        if self._closed:
+            return
+        note = self._apply_recent_save_result(generation, token)
+        if note:
+            self.status_var.set(note)
+        elif token.get("success_status"):
+            self.status_var.set(token["success_status"])
+
+    def _request_recent_save(self, entries, *, new_path=None, restore_on_error=False,
+                             wait_seconds=0.05, success_status="", error_status=""):
+        self._recent_save_generation += 1
+        generation = self._recent_save_generation
+        worker = self._get_recent_save_worker()
+        token = worker.submit(generation, entries)
+        token["new_path"] = new_path
+        token["restore_on_error"] = restore_on_error
+        token["success_status"] = success_status
+        token["error_status"] = error_status
+        token["fallback_entries"] = list(self._recent)
+        self._recent = list(entries)
+        self._refresh_recent_combo()
+        completed = token["done"].wait(wait_seconds)
+        note = self._apply_recent_save_result(generation, token) if completed else ""
+        return token, completed, note
+
     def clear_recent_analyses(self):
         if self.busy:
             return
-        try:
-            self._recent = save_recent_analyses(self._recent_path, [])
-        except OSError:
-            self.status_var.set("최근 분석 목록을 비우지 못했습니다 — 목록이 그대로 남아 있습니다. 잠시 후 다시 시도해 주세요")
-            return
-        self._refresh_recent_combo()
-        self.status_var.set("최근 분석 목록을 비웠습니다")
+        failure = "최근 분석 목록을 비우지 못했습니다 — 목록이 그대로 남아 있습니다. 잠시 후 다시 시도해 주세요"
+        success = "최근 분석 목록을 비웠습니다"
+        token, completed, note = self._request_recent_save(
+            [], restore_on_error=True, wait_seconds=0.2,
+            success_status=success, error_status=failure
+        )
+        if completed:
+            self.status_var.set(note if note else success)
+        else:
+            self.status_var.set("최근 분석 목록을 비우는 중입니다")
 
     def _record_recent_analysis(self, path: str, result: dict, use_sevenths: bool,
                                 signature: tuple[int, int] | None = None) -> str:
@@ -1490,15 +1605,9 @@ class App:
         norm = os.path.normcase(os.path.abspath(entry["path"]))
         wanted = [entry, *(e for e in self._recent
                            if os.path.normcase(os.path.abspath(e["path"])) != norm)][:MAX_RECENT_ANALYSES]
-        try:
-            self._recent = save_recent_analyses(recent_path, wanted)
-            dropped = len(wanted) - len(self._recent)
-            note = "" if not dropped else (
-                f"최근 분석 목록이 너무 커서 오래된 {dropped}개를 뺐습니다" if self._recent else failed)
-        except OSError:
-            self._recent = wanted
-            note = "최근 분석 목록을 저장하지 못해 이번 실행 동안만 남습니다"
-        self._refresh_recent_combo()
+        _token, _completed, note = self._request_recent_save(
+            wanted, new_path=entry["path"], wait_seconds=0.05
+        )
         return note
 
     def _update_result_banner(self):
@@ -1744,7 +1853,17 @@ class App:
                 self._state["use_sevenths"] = bool(self.sevenths_var.get())
             except tk.TclError:
                 pass
-        self._save_state()
+        if not self._save_state():
+            status = getattr(self, "status_var", None)
+            if status is not None:
+                try:
+                    status.set("창 크기와 앱 설정을 저장하지 못했습니다 — 다음 실행에는 기본값으로 열릴 수 있습니다")
+                except tk.TclError:
+                    pass
+        recent_worker = getattr(self, "_recent_save_worker", None)
+        if recent_worker is not None:
+            self._recent_save_worker = None
+            recent_worker.close()
         drop = getattr(self, "_drop_target", None)
         if drop is not None:
             self._drop_target = None
@@ -1784,19 +1903,21 @@ class App:
         """
         self.last_input = path
         self.path_var.set(shorten_middle(path))
+        state_note = ""
         if getattr(self, "_state", None) is not None:
             parent = os.path.dirname(os.path.abspath(path))
             if parent:
                 self._state["last_dir"] = parent
-                self._save_state()
+                if not self._save_state():
+                    state_note = " — 마지막 폴더 위치를 저장하지 못했습니다"
         self._update_result_banner()
         self.refresh_buttons()
         if not self.result.get("segments"):
             self.progress["value"] = 0
             self.folder_btn.pack_forget()
-            self.status_var.set("파일 선택됨 — [▶ 분석 시작] 버튼을 누르세요")
+            self.status_var.set("파일 선택됨 — [▶ 분석 시작] 버튼을 누르세요" + state_note)
         else:
-            self.status_var.set("파일 선택됨 — [▶ 분석 시작]을 누르면 새 곡을 분석합니다 (이전 결과 유지 중)")
+            self.status_var.set("파일 선택됨 — [▶ 분석 시작]을 누르면 새 곡을 분석합니다 (이전 결과 유지 중)" + state_note)
 
     def refresh_buttons(self):
         """버튼 상태는 현재 작업 상태 하나에서만 정한다."""
