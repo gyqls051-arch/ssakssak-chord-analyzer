@@ -2354,7 +2354,8 @@ class App:
                     step = int(m.group(1))
                     self.progress["value"] = step / 6 * 100
                     if not self._cancel.is_set():
-                        self.status_var.set(f"진행 중 ({step}/6) — {m.group(2).strip()}")
+                        stage = m.group(2).split(": ")[0].strip()  # 파일 위치는 위에 이미 보인다
+                        self.status_var.set(f"진행 중 ({step}/6) — {stage}")
 
     def finish(self):
         worker = getattr(self, "_worker_result", None)
