@@ -2584,6 +2584,7 @@ def main():
         except (AttributeError, OSError):
             pass
     config_dir = default_config_dir()
+    analyze.app_cache_dir = str(config_dir / "numba-cache")
     cli_files = [a for a in sys.argv[1:] if not a.startswith("-") or os.path.isfile(a)]
     instance = SingleInstance()
     root = tk.Tk()

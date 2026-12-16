@@ -609,6 +609,52 @@ def test_unwritable_numba_cache():
             subprocess.run(["icacls", denied, "/remove:d", user, "/T"], check=True, capture_output=True)
 
 
+def test_app_cache_is_reused():
+    """실행 파일처럼 소스가 매번 다른 폴더에 풀려도 앞서 만든 캐시를 다시 쓰고, 다른 곳에는 남기지 않는다."""
+    print("\n[6.13] 앱 캐시 다시 쓰기")
+    here = os.path.dirname(os.path.abspath(__file__))
+    code = """
+import inspect, os, sys
+sys.path.insert(0, sys.argv[1])
+sys.frozen = True                          # 실행 파일처럼
+import analyze
+analyze.app_cache_dir = sys.argv[2]
+unpacked = sys.argv[3]                     # 이번 실행에 풀린 폴더
+real = inspect.getfile
+inspect.getfile = lambda f: os.path.join(unpacked, "librosa", "x.py") if "librosa" in str(f) else real(f)
+analyze.make_numba_cache_optional()
+from numba.core import event
+import librosa, numpy as np
+with event.install_recorder("numba:run_pass") as seen:  # 실제로 컴파일할 때만 지나는 단계
+    librosa.util.localmax(np.arange(9.0)); librosa.zero_crossings(np.arange(9.0))
+print(len(seen.buffer))
+"""
+
+    def run(cache, unpacked, local):
+        r = subprocess.run([sys.executable, "-B", "-c", code, here, cache, unpacked], capture_output=True, text=True,
+                           encoding="utf-8", timeout=180, env={**os.environ, "LOCALAPPDATA": local})
+        return int(r.stdout) if r.returncode == 0 else r.stderr[-300:]
+
+    def files(folder):
+        return sorted(os.path.join(d, f) for d, _, names in os.walk(folder) for f in names)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cache, local = os.path.join(tmp, "app", "numba-cache"), os.path.join(tmp, "local")
+        os.mkdir(local)
+        first = run(cache, os.path.join(tmp, "_MEI1"), local)
+        made = files(cache)
+        second = run(cache, os.path.join(tmp, "_MEI2"), local)
+        check("처음에는 컴파일해서 저장", isinstance(first, int) and first > 0 and made, first)
+        check("폴더가 바뀌어도 다시 컴파일하지 않음", second == 0, second)
+        check("캐시 파일이 늘지 않음", files(cache) == made)
+
+        with open(os.path.join(tmp, "file"), "w"):
+            pass
+        blocked = run(os.path.join(tmp, "file", "cache"), os.path.join(tmp, "_MEI3"), local)
+        check("앱 폴더를 못 써도 계산됨", isinstance(blocked, int) and blocked > 0, blocked)
+        check("numba 공용 폴더에 남긴 파일 없음", not files(local), files(local)[:3])
+
+
 # ---------------------------------------------------------------------------
 # 7. 에러 처리
 # ---------------------------------------------------------------------------
@@ -660,6 +706,7 @@ def main():
     test_refine_tempo()
     test_relative_key()
     test_unwritable_numba_cache()
+    test_app_cache_is_reused()
     test_error_handling()
 
     print("\n" + "=" * 60)
