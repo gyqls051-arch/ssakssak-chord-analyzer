@@ -653,7 +653,10 @@ class DragDropAndIpcTest(unittest.TestCase):
                 kernel32.GlobalUnlock(hmem)
 
                 user32.SendMessageW(hwnd, gui._Win32DropTarget.WM_DROPFILES, hmem, 0)
-                root.update()
+                deadline = time.monotonic() + 0.5
+                while app.last_input != str(song) and time.monotonic() < deadline:
+                    root.update()
+                    time.sleep(0.01)
 
                 self.assertEqual(app.last_input, str(song))
             finally:

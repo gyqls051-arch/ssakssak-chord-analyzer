@@ -839,13 +839,20 @@ def send_to_running_instance(config_dir: str | os.PathLike[str],
 # --- Windows 창 파일 끌어다 놓기 (WM_DROPFILES, 외부 패키지 불필요) ---
 
 class _Win32DropTarget:
-    """tkinter 최상위 창에 Win32 DragAcceptFiles / WM_DROPFILES 를 연결한다."""
+    """tkinter 최상위 창에 Win32 DragAcceptFiles / WM_DROPFILES 를 연결한다.
+
+    주의: _wndproc 은 Tcl/Tk 의 DispatchMessageW 안에서 호출되므로
+    내부에서 root.after() 등 Tcl/Tk API 를 직접 부르면 CPython 3.13 에서
+    PyEval_RestoreThread(GIL 상태 불일치) 치명적 오류(0xC0000409)가 난다.
+    따라서 _wndproc 은 순수 파이썬 큐에 경로만 넣고, 메인 루프 타이머가 꺼내 처리한다.
+    """
 
     WM_DROPFILES = 0x0233
     WM_COPYGLOBALDATA = 0x0049
     GWLP_WNDPROC = -4
     GA_ROOT = 2
     MSGFLT_ALLOW = 1
+    POLL_MS = 25
 
     def __init__(self, root: tk.Tk, on_drop):
         self._root = root
@@ -856,6 +863,29 @@ class _Win32DropTarget:
         self._user32 = None
         self._shell32 = None
         self._set_wndproc = None
+        self._pending: collections.deque[list[str]] = collections.deque()
+        self._poll_id = None
+        self._installed = False
+
+    def _enqueue_drop(self, dropped: list[str]) -> None:
+        if dropped:
+            self._pending.append(list(dropped))
+
+    def _poll_pending(self) -> None:
+        self._poll_id = None
+        if not self._installed:
+            return
+        while self._pending:
+            paths = self._pending.popleft()
+            try:
+                self._on_drop(paths)
+            except Exception:
+                pass
+        if self._installed:
+            try:
+                self._poll_id = self._root.after(self.POLL_MS, self._poll_pending)
+            except tk.TclError:
+                self._installed = False
 
     def install(self) -> bool:
         if sys.platform != "win32":
@@ -918,10 +948,7 @@ class _Win32DropTarget:
                     finally:
                         shell32.DragFinish(hdrop)
                     if dropped:
-                        try:
-                            self._root.after(0, lambda: self._on_drop(dropped))
-                        except tk.TclError:
-                            pass
+                        self._enqueue_drop(dropped)
                     return 0
                 if self._orig_proc:
                     return user32.CallWindowProcW(self._orig_proc, h, msg, wp, lp)
@@ -940,11 +967,22 @@ class _Win32DropTarget:
             self._user32 = user32
             self._shell32 = shell32
             self._set_wndproc = set_fn
+            self._installed = True
+            self._poll_id = self._root.after(self.POLL_MS, self._poll_pending)
             return True
         except Exception:
             return False
 
     def uninstall(self):
+        self._installed = False
+        poll_id = self._poll_id
+        self._poll_id = None
+        if poll_id is not None:
+            try:
+                self._root.after_cancel(poll_id)
+            except (tk.TclError, Exception):
+                pass
+        self._pending.clear()
         hwnd, orig = self._hwnd, self._orig_proc
         self._hwnd = None
         self._orig_proc = None
