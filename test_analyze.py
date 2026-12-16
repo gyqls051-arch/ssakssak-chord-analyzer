@@ -398,6 +398,218 @@ def test_stereo_delay_chord_integration():
 
 
 # ---------------------------------------------------------------------------
+# 6.9 빠르기 — 절반/두 배 오류, MIDI 격자
+# ---------------------------------------------------------------------------
+
+SONG_CHORDS = [("F#", 6, (0, 4, 7)), ("D#m", 3, (0, 3, 7)), ("B", 11, (0, 4, 7)), ("C#", 1, (0, 4, 7))]
+
+
+def make_song(bpm, chord_beats=4, chords=16, eighths=False, backbeat=False, kick_every=2, sr=44100, seed=1):
+    """톱니파 화음 + 베이스 + 드럼. 반환: (신호, [(코드, 시작초, 끝초)])"""
+    beat = 60.0 / bpm
+    rng = np.random.default_rng(seed)
+    y = np.zeros(int(chords * chord_beats * beat * sr) + sr // 4)
+    truth = []
+
+    def add(at, sound):
+        i = int(round(at * sr))
+        n = min(len(sound), len(y) - i)
+        y[i:i + n] += sound[:n]
+
+    def tone(pitch, sec, partials, decay=0.0):
+        t = np.arange(int(sec * sr)) / sr
+        f = 440.0 * 2 ** ((pitch - 69) / 12)
+        wave_ = sum(np.sin(2 * np.pi * h * f * t) / h for h in range(1, partials + 1))
+        return wave_ * np.minimum(1, t / 0.01) * np.minimum(1, (t[-1] - t) / 0.03) * np.exp(-t * decay)
+
+    def noise(sec, decay, gain):
+        t = np.arange(int(sec * sr)) / sr
+        return gain * rng.standard_normal(len(t)) * np.exp(-t * decay)
+
+    kick_t = np.arange(int(0.09 * sr)) / sr
+    kick = 0.25 * np.sin(2 * np.pi * 72 * kick_t) * np.exp(-kick_t * 45)
+    for c in range(chords):
+        name, root, intervals = SONG_CHORDS[c % 4]
+        start = c * chord_beats * beat
+        truth.append((name, start, start + chord_beats * beat))
+        for iv in intervals:
+            add(start, 0.12 * tone(60 + (root + iv) % 12, chord_beats * beat, 8))
+        for b in range(0, chord_beats, 2):
+            add(start + b * beat, 0.3 * tone(36 + root, 2 * beat, 3, decay=3))
+    for b in range(chords * chord_beats):
+        add(b * beat, noise(0.025, 220, 0.06))
+        if b % kick_every == 0:
+            add(b * beat, kick)
+        if backbeat and b % 2 == 1:
+            add(b * beat, noise(0.1, 40, 0.16))
+        if eighths:
+            add((b + 0.5) * beat, noise(0.025, 220, 0.06))
+    return (y / np.abs(y).max() * 0.8).astype(np.float32), truth
+
+
+def chord_hits(segments, truth):
+    return sum(any(c == name and s <= (t0 + t1) / 2 < e for c, s, e in segments) for name, t0, t1 in truth)
+
+
+def test_tempo_octave():
+    print("\n[6.9] 빠르기 절반/두 배 오류")
+    import soundfile
+    cases = [
+        ("180 톱니파 (예전: 90)", 180, {}),
+        ("170 스네어 (예전: 85)", 170, {"backbeat": True}),
+        ("150 8분 음표 (예전: 100)", 150, {"eighths": True, "kick_every": 1}),
+        ("120", 120, {}),
+        ("100 두 박 코드 (200 이 되면 안 됨)", 100, {"chord_beats": 2, "eighths": True, "backbeat": True}),
+        ("90 (180 이 되면 안 됨)", 90, {}),
+        ("80 8분 음표 (예전: 160)", 80, {"eighths": True, "backbeat": True}),
+        ("72", 72, {}),
+        ("60", 60, {}),
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        wav, mid = os.path.join(tmp, "song.wav"), os.path.join(tmp, "song.mid")
+        for label, bpm, options in cases:
+            y, truth = make_song(bpm, **options)
+            soundfile.write(wav, y, 44100)
+            result = analyze.analyze(wav, use_sevenths=True)
+            check(f"{label} → {bpm} BPM ±0.5%", abs(result["tempo"] / bpm - 1) < 0.005, f"got {result['tempo']:.2f}")
+            hits = chord_hits(result["segments"], truth)
+            # 첫 코드 F# 은 D#m7 과 음이 겹쳐 하나까지는 봐준다
+            check(f"{label} 코드 정확", hits >= len(truth) - 1, f"{hits}/{len(truth)}")
+            if options.get("chord_beats", 4) != 4:
+                continue
+            analyze.save_midi(result["segments"], mid, tempo_bpm=result["tempo"], key=result["key"])
+            tempo, starts = read_midi(mid)
+            # 코드는 정확히 4박마다 시작한다 — 빠르기가 1%만 어긋나도 뒤쪽에서 깨진다
+            check(f"{label} MIDI 템포·마디 일치", abs(tempo / bpm - 1) < 0.005 and starts[-1] == 60
+                  and len(starts) >= 15 and all(s % 4 == 0 for s in starts),
+                  f"tempo={tempo:.2f} starts={starts}")
+
+
+def read_midi(path):
+    """MIDI 파일의 (BPM, 음이 시작하는 박 목록). 외부 패키지 없이 이 앱이 쓰는 형식만 읽는다."""
+    with open(path, "rb") as f:
+        data = f.read()
+    ticks = struct.unpack(">H", data[12:14])[0]
+    tempo, starts, pos = 0.0, set(), 14
+    while pos < len(data):
+        end = pos + 8 + struct.unpack(">I", data[pos + 4:pos + 8])[0]
+        pos, now = pos + 8, 0
+        while pos < end:
+            delta = 0
+            while True:
+                byte = data[pos]
+                pos += 1
+                delta = delta << 7 | byte & 0x7F
+                if byte < 0x80:
+                    break
+            now += delta
+            status = data[pos]
+            if status == 0xFF:
+                kind, size = data[pos + 1], data[pos + 2]
+                if kind == 0x51:
+                    tempo = 6e7 / int.from_bytes(data[pos + 3:pos + 6], "big")
+                pos += 3 + size
+            elif status >> 4 == 0xC:
+                pos += 2
+            else:
+                if status >> 4 == 9 and data[pos + 2]:
+                    starts.add(now / ticks)
+                pos += 3
+        pos = end
+    return tempo, sorted(starts)
+
+
+def test_refine_tempo():
+    print("\n[6.10] 비트로 빠르기 다듬기")
+    beats = np.arange(64) * 0.4 + 0.1                         # 150 BPM
+    jitter = np.round(beats * 44100 / 512) * 512 / 44100       # 프레임 단위 반올림
+    check("152 → 150", abs(analyze.refine_tempo(jitter, 152.0) - 150.0) < 0.1)
+    check("비트가 하나 빠져도 같음", abs(analyze.refine_tempo(np.delete(jitter, 20), 152.0) - 150.0) < 0.1)
+    check("비트가 적으면 그대로", analyze.refine_tempo(jitter[:5], 152.0) == 152.0)
+
+
+# ---------------------------------------------------------------------------
+# 6.11 나란한조 · 조표
+# ---------------------------------------------------------------------------
+
+def test_relative_key():
+    print("\n[6.11] 나란한조")
+    names, templates = analyze.build_templates(use_sevenths=False)
+
+    def key_of(progression):
+        chroma = sum(templates[names.index(c)] for c in progression.split())
+        best, _, scores = analyze.estimate_key(chroma)
+        return best, analyze.ambiguous_relative_key(best, scores)
+
+    check("Am F C G → 둘 다 표시", set(key_of("Am F C G")) == {"C Major", "A Minor"}, f"got {key_of('Am F C G')}")
+    check("C F G C → C Major 하나만", key_of("C F G C") == ("C Major", ""), f"got {key_of('C F G C')}")
+    check("Am Dm E Am → A Minor 하나만", key_of("Am Dm E Am") == ("A Minor", ""), f"got {key_of('Am Dm E Am')}")
+    scores = {f"{n} {q}": 0.0 for n in analyze.NOTE_NAMES for q in ("Major", "Minor")}
+    check("A Minor 의 나란한조 = C Major", analyze.ambiguous_relative_key("A Minor", scores) == "C Major")
+    check("F# Major 의 나란한조 = D# Minor", analyze.ambiguous_relative_key("F# Major", scores) == "D# Minor")
+
+    check("조표: C/Am 없음", analyze.key_signature("C Major")[0] == analyze.key_signature("A Minor")[0] == 0)
+    check("조표: G 샵 1개", analyze.key_signature("G Major") == (1, 1, 0))
+    check("조표: F 플랫 1개", analyze.key_signature("F Major") == (1, -1, 0))
+    check("조표: C Minor 플랫 3개", analyze.key_signature("C Minor") == (3, -1, 1))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        wav, out, mid = (os.path.join(tmp, n) for n in ("am.wav", "am.txt", "am.mid"))
+        make_test_wav(wav, progression=("Am", "F", "C", "G"))
+        result = analyze.analyze(wav, out, visualize=True)
+        check("결과에 두 조 표시", set(result["key_label"].split(" 또는 ")) == {"C Major", "A Minor"},
+              f"got {result['key_label']}")
+        check("key 는 한 조 그대로", result["key"] in ("C Major", "A Minor"))
+        with open(out, encoding="utf-8") as f:
+            check("문서에 두 조 표시", f"추정 조성: {result['key_label']}  (" in f.read())
+        check("이미지 저장", os.path.getsize(os.path.join(tmp, "am_timeline.png")) > 0)
+        analyze.save_midi(result["segments"], mid, tempo_bpm=result["tempo"], key=result["key"])
+        with open(mid, "rb") as f:
+            check("MIDI 조표 기록", b"\xff\x59\x02\x00" in f.read())
+
+
+# ---------------------------------------------------------------------------
+# 6.12 numba 캐시를 쓸 수 없는 PC
+# ---------------------------------------------------------------------------
+
+def test_unwritable_numba_cache():
+    print("\n[6.12] 캐시 폴더를 쓸 수 없음")
+    here = os.path.dirname(os.path.abspath(__file__))
+    setup = ("import sys; sys.path.insert(0, sys.argv[1]); from numba.core import caching; "
+             "caching.CacheImpl._locator_classes = caching.CacheImpl._locator_classes[:1]; import analyze; ")
+
+    def run(code, cache_dir, *args):
+        try:
+            return subprocess.run([sys.executable, "-B", "-c", setup + code, here, *args], capture_output=True,
+                                  text=True, encoding="utf-8", timeout=180, env={**os.environ, "NUMBA_CACHE_DIR": cache_dir})
+        except subprocess.TimeoutExpired:
+            return None
+
+    with tempfile.TemporaryDirectory() as tmp:
+        blocker = os.path.join(tmp, "file")
+        with open(blocker, "w"):
+            pass
+        r = run("analyze.make_numba_cache_optional(); import librosa; librosa.resample; librosa.util.localmax",
+                os.path.join(blocker, "cache"))
+        check("폴더를 못 만들어도 엔진을 불러옴", r and r.returncode == 0, r and r.stderr[-300:])
+
+        if sys.platform != "win32":
+            return
+        denied, wav = os.path.join(tmp, "denied"), os.path.join(tmp, "song.wav")
+        os.mkdir(denied)
+        make_test_wav(wav, repeats=1)
+        user = f"{os.environ.get('USERDOMAIN', '.')}\\{os.environ['USERNAME']}"
+        subprocess.run(["icacls", denied, "/deny", f"{user}:(OI)(CI)(WD)"], check=True, capture_output=True)
+        try:
+            r = run("r = analyze.analyze(sys.argv[2]); assert r['key'] == 'C Major'", denied, wav)
+            check("파일만 못 만드는 폴더에서도 분석 완료", r and r.returncode == 0, r.stderr[-300:] if r else "시간 초과")
+            left = [f for _, _, files in os.walk(denied) for f in files]
+            check("캐시 폴더에 남긴 파일 없음", not left, f"{left[:3]}")
+        finally:
+            subprocess.run(["icacls", denied, "/remove:d", user, "/T"], check=True, capture_output=True)
+
+
+# ---------------------------------------------------------------------------
 # 7. 에러 처리
 # ---------------------------------------------------------------------------
 
@@ -444,6 +656,10 @@ def main():
     test_stereo_delay_chord_integration()
     test_end_to_end()
     test_midi_export()
+    test_tempo_octave()
+    test_refine_tempo()
+    test_relative_key()
+    test_unwritable_numba_cache()
     test_error_handling()
 
     print("\n" + "=" * 60)
