@@ -86,7 +86,7 @@ def _close_app(app):
 
 
 def _make_real_app(tmp_dir: Path, *, start_ipc: bool = False, enable_drop: bool = False,
-                   startup_file: str | None = None):
+                   startup_files=()):
     """네트워크 없이 숨긴 실제 Tk Toplevel 창으로 App을 생성한다.
 
     Windows Tcl/Tk 8.6은 한 프로세스에서 tk.Tk()를 여러 번 생성·파괴할 때
@@ -109,7 +109,7 @@ def _make_real_app(tmp_dir: Path, *, start_ipc: bool = False, enable_drop: bool 
     with mock.patch.object(ssak_update, "check_for_update", side_effect=fake_check), \
             mock.patch.object(gui.UpdateClient, "recover"):
         app = gui.App(root, config_dir=tmp_dir, start_ipc=start_ipc,
-                      enable_drop=enable_drop, startup_file=startup_file)
+                      enable_drop=enable_drop, startup_files=startup_files)
     root.update_idletasks()
     return root, app, captured_checks
 
@@ -339,7 +339,7 @@ class M4aSupportTest(unittest.TestCase):
             m4a.write_bytes(b"fake-m4a")
             root, app, _ = _make_real_app(cfg)
             try:
-                app.handle_dropped_file(str(m4a))
+                app.handle_dropped_files([str(m4a)])
                 self.assertIsNone(app.last_input)
                 self.assertIn("m4a", app.status_var.get().lower())
             finally:
@@ -354,9 +354,6 @@ class StatePersistenceTest(unittest.TestCase):
                 "use_sevenths": False,
                 "last_dir": str(Path(td)),
                 "window_geometry": {"width": 900, "height": 620, "x": 100, "y": 80},
-                "recent_analyses": [
-                    gui.build_recent_entry(str(Path(td) / "song.wav"), _sample_result("song.wav"), False),
-                ],
             })
             self.assertFalse(saved["use_sevenths"])
             # 임시 파일 잔여 없음
@@ -365,15 +362,13 @@ class StatePersistenceTest(unittest.TestCase):
             loaded = gui.load_app_state(state_path)
             self.assertFalse(loaded["use_sevenths"])
             self.assertEqual(loaded["window_geometry"], {"width": 900, "height": 620, "x": 100, "y": 80})
-            self.assertEqual(len(loaded["recent_analyses"]), 1)
-            self.assertEqual(loaded["recent_analyses"][0]["segments"][0], ("C", 0.0, 2.0))
 
             # 다양한 손상 형태에서 안전 기본값으로 복구
             for corrupt in (
                 b"{broken json",
                 b"[]",
                 b"\xff\xfe\x00\x01",
-                b'{"use_sevenths": "nope", "window_geometry": {"width": true, "height": 500}, "recent_analyses": ["bad"]}',
+                b'{"use_sevenths": "nope", "window_geometry": {"width": true, "height": 500}}',
             ):
                 state_path.write_bytes(corrupt)
                 recovered = gui.load_app_state(state_path)
@@ -382,6 +377,15 @@ class StatePersistenceTest(unittest.TestCase):
             # 크기 상한 초과 파일도 안전 복구
             state_path.write_bytes(b" " * (gui._MAX_STATE_BYTES + 10))
             self.assertEqual(gui.load_app_state(state_path), gui.default_app_state())
+
+            # 최근 분석은 별도 파일: 저장한 그대로 읽히고, 손상되면 빈 목록
+            recent_path = Path(td) / "recent.json"
+            entry = gui.build_recent_entry(str(Path(td) / "song.wav"), _sample_result("song.wav"), False, (7, 9))
+            self.assertEqual(gui.save_recent_analyses(recent_path, [entry]), [entry])
+            self.assertEqual(gui.load_recent_analyses(recent_path), [entry])
+            for corrupt in (b"{broken", b"[]", b'{"recent_analyses": ["bad"]}', b"[" * 100_000):
+                recent_path.write_bytes(corrupt)
+                self.assertEqual(gui.load_recent_analyses(recent_path), [])
 
             # update_prefs.json 손상 복구도 확인
             prefs_path = Path(td) / "update_prefs.json"
@@ -397,7 +401,7 @@ class StatePersistenceTest(unittest.TestCase):
                 for i in range(12):
                     p = str(Path(td) / f"song_{i:02d}.wav")
                     app._record_recent_analysis(p, _sample_result(p, key="C Major"), True)
-                recent = app._state["recent_analyses"]
+                recent = app._recent
                 self.assertEqual(len(recent), gui.MAX_RECENT_ANALYSES)
                 self.assertTrue(recent[0]["path"].endswith("song_11.wav"))
                 self.assertTrue(recent[-1]["path"].endswith("song_02.wav"))
@@ -405,7 +409,7 @@ class StatePersistenceTest(unittest.TestCase):
                 # 이미 있는 곡을 다시 분석하면 중복 없이 맨 앞으로 이동
                 re_path = str(Path(td) / "song_05.wav")
                 app._record_recent_analysis(re_path, _sample_result(re_path, key="A Minor"), False)
-                recent2 = app._state["recent_analyses"]
+                recent2 = app._recent
                 self.assertEqual(len(recent2), gui.MAX_RECENT_ANALYSES)
                 self.assertEqual(recent2[0]["path"], re_path)
                 self.assertEqual(recent2[0]["key"], "A Minor")
@@ -663,7 +667,7 @@ class DragDropAndIpcTest(unittest.TestCase):
             root, app, _ = _make_real_app(cfg, start_ipc=True)
             try:
                 self.assertTrue((cfg / "instance.json").is_file())
-                ok = gui.send_to_running_instance(cfg, str(song))
+                ok = gui.send_to_running_instance(cfg, [str(song)])
                 self.assertTrue(ok)
                 app._drain_queues()
                 self.assertEqual(app.last_input, str(song))
@@ -691,7 +695,7 @@ class DragDropAndIpcTest(unittest.TestCase):
                     mock.patch.object(gui, "App") as app_cls:
                 gui.main()
             send_fn.assert_called_once()
-            self.assertEqual(send_fn.call_args.args[1], str(song))
+            self.assertEqual(send_fn.call_args.args[1], [str(song)])
             notice.assert_not_called()
             app_cls.assert_not_called()
             tk_root.return_value.destroy.assert_called_once()
