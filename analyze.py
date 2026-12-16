@@ -49,6 +49,9 @@ ANALYSIS_SAMPLE_RATE = 22050
 _CACHE_SETUP_LOCK = threading.Lock()
 _cache_setup_done = False
 
+# 앱이 정해 주는 캐시 폴더 (gui.main 이 설정 폴더 안으로 정한다). None 이면 numba 가 고른다.
+app_cache_dir = None
+
 
 def make_numba_cache_optional():
     """numba 컴파일 캐시를 저장할 수 없는 PC에서도 분석이 되게 한다.
@@ -57,6 +60,9 @@ def make_numba_cache_optional():
     RuntimeError 가 나고, 폴더는 있는데 파일만 못 만들면 tempfile 이 거의 끝없이 다시 시도한다.
     캐시는 속도를 위한 것이므로 못 쓰면 메모리에서 컴파일만 한다 (첫 분석이 느려질 뿐이다).
     numba 를 불러오는 데 시간이 걸려 앱 시작이 아니라 첫 분석 직전에 부른다.
+
+    app_cache_dir 이 정해져 있으면 그 안에만 저장한다. numba 는 캐시 폴더 이름을 소스 경로로 짓는데,
+    실행 파일은 켤 때마다 다른 임시 폴더에 풀리므로 그대로 두면 매번 새 폴더가 쌓이고 다시 쓰지도 못한다.
     """
     global _cache_setup_done
     with _CACHE_SETUP_LOCK:
@@ -95,6 +101,17 @@ def make_numba_cache_optional():
             def from_function(cls, py_func, py_file):
                 return cls(py_func, py_file)
 
+        class AppCacheLocator(caching.UserWideCacheLocator):
+            """소스 경로 대신 모듈 이름으로 폴더를 정해 다음 실행에서도 같은 캐시를 찾는다.
+
+            실행 파일이 바뀌면 numba 가 표식(get_source_stamp)을 보고 같은 자리에 새로 쓴다.
+            """
+
+            def __init__(self, py_func, py_file):
+                self._py_file = py_file
+                self._lineno = py_func.__code__.co_firstlineno
+                self._cache_path = os.path.join(app_cache_dir, py_func.__module__)
+
         @contextlib.contextmanager
         def ignore_cache_errors(self):
             # 디스크가 찼거나 캐시 파일이 깨졌어도 새로 컴파일하면 된다
@@ -105,7 +122,9 @@ def make_numba_cache_optional():
 
         caching._CacheLocator.ensure_cache_path = ensure_cache_path
         caching.Cache._guard_against_spurious_io_errors = ignore_cache_errors
-        caching.CacheImpl._locator_classes = [*caching.CacheImpl._locator_classes, NoCacheLocator]
+        # 앱 폴더를 못 쓸 때 numba 기본 위치로 넘어가면 거기에 다시 쌓이므로 캐시 없이 돈다
+        usual = [AppCacheLocator] if app_cache_dir else caching.CacheImpl._locator_classes
+        caching.CacheImpl._locator_classes = [*usual, NoCacheLocator]
         _cache_setup_done = True
 
 
