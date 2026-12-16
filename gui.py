@@ -9,7 +9,6 @@
 import collections
 import contextlib
 import dataclasses
-import importlib
 import io
 import json
 import math
@@ -29,12 +28,15 @@ import traceback
 import webbrowser
 
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
-from tkinter.scrolledtext import ScrolledText
+from tkinter import filedialog, ttk
+
+from PIL import Image, ImageDraw
 
 import analyze
 import ssak_update
+import ui_kit
 from ssak_installer import Client as UpdateClient, Config as UpdateConfig
+from ui_kit import ScrolledText
 from version import APP_VERSION
 
 # 리포 루트의 version.json (raw.githubusercontent — 무료, CI가 태그 릴리스 때 갱신)
@@ -64,7 +66,6 @@ ALLOWED_OFFCUT_URLS = frozenset({
     "https://www.offcut.dev/",
     "https://www.offcut.dev",
 })
-OFFCUT_BANNER_BG = "#001eff"
 OFFCUT_ALT_TEXT = "AD · OFFCUT — 프리미어 프로 AI 컷편집·자막 플러그인 (offcut.dev)"
 RELEASES_URL = ssak_update.manual_release_url("ssakssak-chord-analyzer")
 _RELEASE_URL_RE = re.compile(
@@ -1126,12 +1127,6 @@ def shorten_middle(text: str, limit: int = 60) -> str:
     return text[:head] + "…" + text[-(limit - head - 1):]
 
 
-def _asset_path(name: str) -> pathlib.Path:
-    """번들 실행 파일(_MEIPASS)과 소스 실행 모두에서 assets/brand 경로를 찾는다."""
-    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
-    return pathlib.Path(base) / "assets" / "brand" / name
-
-
 def _fit_aspect_size(src_w: int, src_h: int, max_w: int, max_h: int) -> tuple[int, int]:
     """원본 비율을 유지하면서 max_w x max_h 안에 맞추는 크기를 계산한다."""
     if src_w <= 0 or src_h <= 0:
@@ -1140,26 +1135,18 @@ def _fit_aspect_size(src_w: int, src_h: int, max_w: int, max_h: int) -> tuple[in
     return max(1, round(src_w * scale)), max(1, round(src_h * scale))
 
 
-def _render_banner_photo(master, path: pathlib.Path, max_w: int, max_h: int):
-    """내장 가로형 배너 이미지를 원본 비율 그대로 축소해 PhotoImage로 만든다 (오프라인 전용)."""
-    if not path.is_file():
-        return None
+def _render_banner_photo(master, path, max_w: int, max_h: int):
+    """앱에 든 배너 그림을 원본 비율 그대로 줄이고 모서리만 둥글린다. 그림을 읽을 수 없으면 None."""
     try:
-        pil_image = importlib.import_module("PIL.Image")
-        with pil_image.open(path) as im:
-            rgb = im.convert("RGB")
-            tw, th = _fit_aspect_size(rgb.width, rgb.height, max_w, max_h)
-            resampling = getattr(pil_image, "Resampling", pil_image)
-            resized = rgb.resize((tw, th), resampling.LANCZOS)
-            buf = io.BytesIO()
-            resized.save(buf, format="PPM")
-            return tk.PhotoImage(master=master, data=buf.getvalue())
-    except Exception:
-        pass
-    try:
-        raw = tk.PhotoImage(master=master, file=str(path))
-        factor = max(1, math.ceil(max(raw.width() / max(1, max_w), raw.height() / max(1, max_h))))
-        return raw.subsample(factor, factor) if factor > 1 else raw
+        with Image.open(path) as im:
+            tw, th = _fit_aspect_size(im.width, im.height, max_w, max_h)
+            resized = im.convert("RGB").resize((tw, th), Image.LANCZOS)
+        mask = Image.new("L", (tw * 4, th * 4))
+        ImageDraw.Draw(mask).rounded_rectangle((0, 0, tw * 4 - 1, th * 4 - 1), th // 7 * 4, fill=255)
+        resized.putalpha(mask.resize((tw, th), Image.LANCZOS))
+        buf = io.BytesIO()
+        resized.save(buf, format="PNG")
+        return tk.PhotoImage(master=master, data=buf.getvalue())
     except (tk.TclError, OSError):
         return None
 
@@ -1171,6 +1158,7 @@ def _estimate_lines(text: str, width: int = 48) -> int:
 class App:
     MAX_DIALOG_BODY_LINES = 12
     SCROLL_BODY_THRESHOLD = 8
+    INSTALL_LABEL = "업데이트하고 다시 시작"
 
     _recent = ()             # 최근 분석 항목 (recent.json)
     _analyzing_signature = None
@@ -1178,6 +1166,8 @@ class App:
     _killswitch = None       # 이번 실행에서 받은 사용 중지 안내
     _last_recent_save = None  # 마지막으로 맡긴 최근 분석 저장 (종료할 때 끝났는지 본다)
     _quit_deadline = None    # 저장이 끝나길 기다리는 종료의 기한
+    kit = None               # 화면 부품. 화면 없이 판단만 시험할 때는 None
+    _window_size = (960, 700)
 
     def __init__(self, root: tk.Tk, config_dir: str | os.PathLike[str] | None = None,
                  *, start_ipc: bool = True, enable_drop: bool = True,
@@ -1216,129 +1206,24 @@ class App:
         self._recent_save_worker = None
         self._recent_save_generation = 0
 
-        root.title("음원 코드/조성 분석기")
+        root.title(ui_kit.APP_NAME)
         self.scale = max(1.0, root.winfo_fpixels("1i") / 96)
+        self.kit = ui_kit.setup(root, self.scale)
+        root.configure(bg=self.kit.theme.bg)
         root.minsize(self.px(640), self.px(420))
         self._apply_saved_geometry()
         root.protocol("WM_DELETE_WINDOW", self.on_close)
-
-        # --- 상단: 파일 선택 + 실행 버튼 ---
-        top = ttk.Frame(root, padding=(10, 10, 10, 4))
-        top.pack(fill="x")
-
-        self.open_btn = ttk.Button(top, text="🎵  음원 파일 열기", command=self.pick_file)
-        self.open_btn.pack(side="left")
-
-        self.analyze_btn = ttk.Button(top, text="▶  분석 시작", command=self.on_analyze,
-                                      state="disabled")
-        self.analyze_btn.pack(side="left", padx=(6, 0))
-
-        self.sevenths_var = tk.BooleanVar(value=bool(self._state.get("use_sevenths", True)))
-        ttk.Checkbutton(top, text="7th 코드 인식", variable=self.sevenths_var,
-                        command=self.on_toggle_sevenths
-                        ).pack(side="left", padx=(8, 0))
-
-        # 내보내기 버튼들 (분석 완료 후 활성화 — 저장은 사용자가 원할 때만)
-        self.midi_btn = ttk.Button(top, text="🎹 MIDI 저장", command=self.export_midi,
-                                   state="disabled")
-        self.midi_btn.pack(side="right", padx=(6, 0))
-
-        self.image_btn = ttk.Button(top, text="🖼 이미지 저장", command=self.export_image,
-                                    state="disabled")
-        self.image_btn.pack(side="right", padx=(6, 0))
-
-        self.doc_btn = ttk.Button(top, text="📄 문서 내보내기", command=self.export_doc,
-                                  state="disabled")
-        self.doc_btn.pack(side="right")
-
-        self.path_var = tk.StringVar(value="mp3 / wav / flac / ogg 파일을 선택하거나 창 안으로 끌어다 놓으세요")
-        ttk.Label(root, textvariable=self.path_var, foreground="#555", padding=(12, 0, 10, 4)
-                  ).pack(fill="x")
-
-        # --- 최근 분석 목록 (다시 분석하지 않고 열기) ---
-        recent_row = ttk.Frame(root, padding=(10, 0, 10, 6))
-        recent_row.pack(fill="x")
-        ttk.Label(recent_row, text="최근 분석:").pack(side="left")
-        self.recent_var = tk.StringVar(value="")
-        self.recent_combo = ttk.Combobox(recent_row, textvariable=self.recent_var, state="readonly")
-        self.recent_combo.pack(side="left", fill="x", expand=True, padx=(6, 6))
-        self.recent_combo.bind("<<ComboboxSelected>>", self._on_recent_selected)
-        self.clear_recent_btn = ttk.Button(recent_row, text="목록 비우기", command=self.clear_recent_analyses,
-                                           state="disabled")
-        self.clear_recent_btn.pack(side="right")
-
-        # --- 하단 요소는 창이 작아도 잘리지 않게 본문보다 먼저 배치한다 ---
-        # OFFCUT 가로형 이미지 배너 (앱 내장 banner.png — 오프라인에서도 동일하게 표시)
-        self._ad_banner_path = _asset_path("banner.png")
-        self._ad_banner_photo = None
-        self._ad_banner_last_w = 0
-        self.adbar = tk.Frame(root, bg=OFFCUT_BANNER_BG, cursor="hand2")
-        self.adbar.pack(fill="x", side="bottom")
-        self.ad_badge = tk.Label(
-            self.adbar, text="AD", bg="#0d1638", fg="#ffffff",
-            font=("Malgun Gothic", 8, "bold"), padx=6, pady=2, cursor="hand2",
-        )
-        self.ad_badge.pack(side="left", padx=(8, 4), pady=4)
-        self.ad_banner_label = tk.Label(
-            self.adbar, text=OFFCUT_ALT_TEXT, bg=OFFCUT_BANNER_BG, fg="#ffffff",
-            font=("Malgun Gothic", 9, "bold"), anchor="center", cursor="hand2",
-        )
-        self.ad_banner_label.pack(side="left", fill="x", expand=True, padx=(4, 8), pady=2)
-        for widget in (self.adbar, self.ad_badge, self.ad_banner_label):
-            widget.bind("<Button-1>", lambda _e: self.visit(OFFCUT_URL))
-        self._update_ad_banner_image(self.px(760))
-        self.adbar.bind("<Configure>", self._on_adbar_configure)
-
-        # 상태바 + 완료 후 폴더 열기 + 업데이트 확인
-        bar = ttk.Frame(root, padding=(10, 2))
-        bar.pack(fill="x", side="bottom")
-        self.update_btn = ttk.Button(bar, text=f"v{APP_VERSION} 업데이트 확인",
-                                     command=self.check_updates)
-        self.update_btn.pack(side="right")
-        self.folder_btn = ttk.Button(bar, text="폴더 열기", command=self.open_saved_folder)
-        self.status_var = tk.StringVar(value="대기 중")
-        self.status_label = ttk.Label(bar, textvariable=self.status_var)
-        self.status_label.pack(side="left", fill="x", expand=True)
-
-        # 업데이트 알림 설정 줄
-        update_row = ttk.Frame(root, padding=(10, 0, 10, 2))
-        update_row.pack(fill="x", side="bottom")
-        self.auto_update_var = tk.BooleanVar(value=bool(self._update_prefs.auto_check_enabled))
-        self.auto_update_check = ttk.Checkbutton(
-            update_row,
-            text="시작 시 업데이트 확인",
-            variable=self.auto_update_var,
-            command=self.on_toggle_auto_update,
-        )
-        self.auto_update_check.pack(side="left")
-        ttk.Label(update_row, text="꺼도 안전 확인을 위해 한 번 접속합니다",
-                  foreground="#666").pack(side="left", padx=(8, 0))
-        self.clear_suppression_btn = ttk.Button(
-            update_row, text="알림 숨김 해제", command=self.clear_update_suppression
-        )
-        self._refresh_update_suppression_ui()
-
-        # --- 진행바 (6단계 진행 상황을 [n/6] 마커로 파싱해서 표시) ---
-        progress_row = ttk.Frame(root)
-        progress_row.pack(fill="x", padx=10)
-        self.cancel_btn = ttk.Button(progress_row, text="분석 중단", command=self.cancel_analysis,
-                                     state="disabled")
-        self.cancel_btn.pack(side="right", padx=(6, 0))
-        self.progress = ttk.Progressbar(progress_row, mode="determinate", maximum=100)
-        self.progress.pack(side="left", fill="x", expand=True)
-
-        # --- 현재 표시 중인 분석 결과 배너 (어느 곡의 결과인지 명확히 표시) ---
-        self.result_banner_var = tk.StringVar(value="표시 중인 분석 결과 없음")
-        self.result_banner = ttk.Label(
-            root, textvariable=self.result_banner_var, foreground="#1f3b64",
-            font=("Malgun Gothic", 9, "bold"), padding=(12, 6, 10, 0),
-        )
-        self.result_banner.pack(fill="x")
-
-        # --- 결과 출력 ---
-        self.text = ScrolledText(root, wrap="word", font=("Malgun Gothic", 10),
-                                 state="disabled", padx=8, pady=8)
-        self.text.pack(fill="both", expand=True, padx=10, pady=(4, 8))
+        self._build_banner()
+        self._build_main()
+        self._build_settings()
+        # Tab 은 쌓인 순서로 움직인다. 눈에 보이는 순서(위에서 아래, 왼쪽에서 오른쪽, 광고는 끝)로 다시 쌓는다
+        for widget in (self.sevenths_check, self.analyze_btn, self.cancel_btn, self.folder_btn, self.doc_btn,
+                       self.image_btn, self.midi_btn, self.footer, self.adbar):
+            widget.lift()
+        root.bind("<Configure>", self._on_window_resize)
+        root.bind("<Escape>", lambda _e: self.close_settings())
+        ui_kit.tint_title_bar(root, self.kit.theme, self.kit.theme.band)
+        self._fit_window()
 
         self._update_results = queue.Queue()
         self._update_installing = False
@@ -1354,8 +1239,7 @@ class App:
 
         if self._recent:
             self.load_recent_analysis(0)
-        else:
-            self._show_welcome_text()
+        self.refresh_buttons()
         # 탐색기에서 exe 아이콘 위에 파일을 끌어다 놓고 실행한 경우: 창이 뜬 뒤 선택만 해 둔다
         if startup_files:
             self.q.put(lambda: self.handle_dropped_files(startup_files))
@@ -1378,52 +1262,365 @@ class App:
         if enable_warmup:
             start_pipeline_warmup()
 
+    # --- 화면 만들기 ---
+
+    def _button(self, parent, text, command, style="Line.TButton", icon="", **options):
+        """Enter 로도 눌리는 단추. 자리에 따라 바탕이 다르므로 제목 자리에서는 style 앞에 Band. 를 붙인다."""
+        if icon:
+            options.update(image=self._button_icon(icon, style), compound="left")
+        btn = ttk.Button(parent, text=text, command=command, style=style, **options)
+        btn.bind("<Return>", lambda e: e.widget.invoke())
+        return btn
+
+    def _button_icon(self, icon, style):
+        theme = self.kit.theme
+        return self.kit.button_icon(icon, theme.point_ink if "Primary" in style else theme.ink)
+
+    def _build_banner(self):
+        """창이 작아도 잘리지 않게 맨 먼저 아래에 붙인다. 그림은 앱에 들어 있어 인터넷이 없어도 보인다."""
+        self._ad_banner_path = ui_kit.resource_path("assets", "brand", "banner.png")
+        self._ad_banner_photo = None
+        self._ad_banner_last = None
+        self._ad_max_h = self.px(60)
+        self.adbar = ttk.Frame(self.root, style="Band.TFrame", cursor="hand2")
+        self.adbar.pack(fill="x", side="bottom")
+        row = ttk.Frame(self.adbar, style="Band.TFrame")
+        row.pack(pady=self.px(6))
+        self.ad_badge = ttk.Label(row, text="AD", style="Badge.Band.TLabel")
+        self.ad_badge.pack(side="left", padx=(self.px(8), self.px(8)))
+        t = self.kit.theme
+        self.ad_banner_label = tk.Label(row, text=OFFCUT_ALT_TEXT, bg=t.band, fg=t.ink, font=self.kit.strong, bd=0,
+                                        takefocus=1, highlightthickness=self.px(2), highlightbackground=t.band,
+                                        highlightcolor=t.point_strong)
+        self.ad_banner_label.pack(side="left", padx=(0, self.px(24)))
+        for widget in (self.adbar, row, self.ad_badge, self.ad_banner_label):
+            widget.bind("<Button-1>", lambda _e: self.visit(OFFCUT_URL))
+        for key in ("<Return>", "<space>"):
+            self.ad_banner_label.bind(key, lambda _e: self.visit(OFFCUT_URL))
+        self._update_ad_banner_image(self.px(960))
+        self.adbar.bind("<Configure>", self._on_adbar_configure)
+
+    def _build_main(self):
+        px, kit = self.px, self.kit
+        self.main = ttk.Frame(self.root)
+        self.main.pack(fill="both", expand=True)
+
+        # 제목 자리: 왼쪽은 곡 이름과 조성, 오른쪽은 파일 열기와 최근 분석
+        self.header = ttk.Frame(self.main, style="Band.TFrame")
+        self.header.pack(fill="x")
+        self.disc_label = ttk.Label(self.header, style="Art.Band.TLabel")
+        right = ttk.Frame(self.header, style="Band.TFrame")
+        right.pack(side="right", anchor="n", padx=(px(12), px(24)), pady=px(12))
+        self.header_left = ttk.Frame(self.header, style="Band.TFrame")
+        self.header_left.pack(side="left", fill="both", expand=True, padx=(px(28), 0), pady=(px(14), px(12)))
+
+        self.header_left.bind("<Configure>", lambda _e: self._refresh_header())
+
+        self.title_label = ttk.Label(self.header_left, style="Title.Band.TLabel")
+        self.title_label.pack(anchor="w")
+        self.info_row = ttk.Frame(self.header_left, style="Band.TFrame")
+        self.info_row.pack(anchor="w", pady=(px(6), 0))
+        self.key_label = ttk.Label(self.info_row, style="Chip.TLabel")
+        self.meta_label = ttk.Label(self.info_row, style="Meta.Band.TLabel")
+        self.meta_label.pack(side="left")
+        self.path_label = ttk.Label(self.header_left, style="Path.Band.TLabel")
+
+        buttons = ttk.Frame(right, style="Band.TFrame")
+        buttons.pack(anchor="e")
+        self.open_btn = self._button(buttons, "음원 열기", self.pick_file, "Band.Primary.TButton", "folder")
+        self.open_btn.pack(side="left")
+        self.settings_btn = self._button(buttons, "설정", self.open_settings, "Band.Bare.TButton", "gear")
+        self.settings_btn.pack(side="left", padx=(px(4), 0))
+
+        recent_row = ttk.Frame(right, style="Band.TFrame")
+        recent_row.pack(anchor="e", pady=(px(4), 0))
+        self.recent_var = tk.StringVar(value="")
+        self.recent_combo = ttk.Combobox(recent_row, textvariable=self.recent_var, state="readonly", font=kit.small,
+                                         width=26, height=MAX_RECENT_ANALYSES)
+        self.recent_combo.pack(side="left")
+        self.recent_combo.bind("<<ComboboxSelected>>", self._on_recent_selected)
+        self.clear_recent_btn = self._button(recent_row, "비우기", self.clear_recent_analyses, "Band.Bare.TButton",
+                                             "bin", state="disabled")
+        self.clear_recent_btn.pack(side="left")
+
+        # 아래 줄: 지금 상태와 저장. 창이 작아도 잘리지 않게 본문보다 먼저 배치한다
+        self.footer = footer = ttk.Frame(self.main)
+        footer.pack(fill="x", side="bottom", padx=(px(28), px(24)), pady=(px(6), px(8)))
+        self.midi_btn = self._button(footer, "MIDI", self.export_midi, "Soft.TButton", "music", state="disabled")
+        self.midi_btn.pack(side="right")
+        self.image_btn = self._button(footer, "이미지", self.export_image, "Soft.TButton", "pic", state="disabled")
+        self.image_btn.pack(side="right", padx=px(2))
+        self.doc_btn = self._button(footer, "문서", self.export_doc, "Soft.TButton", "doc", state="disabled")
+        self.doc_btn.pack(side="right")
+        self.save_caption = ttk.Label(footer, text="저장", style="Strong.TLabel")
+        self.folder_btn = self._button(footer, "폴더 열기", self.open_saved_folder, "Bare.TButton", "folder")
+        self.status_var = tk.StringVar(value="대기 중")
+        self.status_label = ttk.Label(footer, textvariable=self.status_var, style="Muted.TLabel", justify="left")
+        self.status_label.pack(side="left", fill="x", expand=True)
+        self.status_label.bind("<Configure>", lambda e: self.status_label.configure(wraplength=max(px(80), e.width)))
+        self.status_var.trace_add("write", lambda *_: self._color_status())
+
+        # 본문 제목 줄
+        self.tools = ttk.Frame(self.main)
+        self.tools.pack(fill="x", padx=(px(28), px(24)), pady=(px(12), px(4)))
+        ttk.Label(self.tools, text="코드 진행", style="H2.TLabel").pack(side="left")
+        self.view_btn = self._button(self.tools, "글로 보기", self.toggle_view, "Bare.TButton", "list")
+        self.analyze_btn = self._button(self.tools, "분석 시작", self.on_analyze, icon="play", state="disabled")
+        self.analyze_btn.pack(side="right")
+        self.cancel_btn = self._button(self.tools, "분석 중단", self.cancel_analysis, icon="stop", state="disabled")
+        self.sevenths_var = tk.BooleanVar(value=bool(self._state.get("use_sevenths", True)))
+        self.sevenths_check = ttk.Checkbutton(self.tools, text="7th 코드 인식", variable=self.sevenths_var,
+                                              command=self.on_toggle_sevenths)
+        self.sevenths_check.pack(side="right", padx=(0, px(14)))
+
+        # 보여 주는 곡과 고른 파일이 다를 때만 나오는 줄, 분석 중에만 나오는 진행 막대
+        self.result_banner_var = tk.StringVar(value="표시 중인 분석 결과 없음")
+        self.result_banner = ttk.Label(self.main, textvariable=self.result_banner_var, style="Notice.TLabel")
+        self.result_banner.bind("<Configure>", lambda e: self.result_banner.configure(wraplength=e.width - px(28)))
+        self.progress = ttk.Progressbar(self.main, mode="determinate", maximum=100)
+
+        # 본문: 안내, 코드 칸, 글이 한자리에 겹쳐 있고 하나만 앞에 나온다
+        self.body = ttk.Frame(self.main)
+        self.body.pack(fill="both", expand=True, padx=(px(24), px(16)), pady=(px(4), 0))
+        self.body.rowconfigure(0, weight=1)
+        self.body.columnconfigure(0, weight=1)
+        self.text = ScrolledText(self.body, wrap="word", width=1, height=1, state="disabled", padx=px(4), pady=px(4))
+        self.text.grid(row=0, column=0, sticky="nswe")
+        self.cards = ui_kit.ChordCards(self.body, kit)
+        self.cards.grid(row=0, column=0, sticky="nswe")
+        self.guide = ttk.Frame(self.body)
+        self.guide.grid(row=0, column=0, sticky="nswe")
+        box = ttk.Frame(self.guide)
+        box.place(relx=0.5, rely=0.46, anchor="center")
+        self.guide_title = ttk.Label(box, style="H1.TLabel")
+        self.guide_title.pack()
+        self.guide_text = ttk.Label(box, justify="center", anchor="center")
+        self.guide_text.pack(pady=(px(6), 0))
+        self.guide_note = ttk.Label(box, style="Muted.TLabel", justify="center", anchor="center")
+        self._show_as_text = False
+
+    def _build_settings(self):
+        px = self.px
+        self.settings_page = ttk.Frame(self.root)
+        top = ttk.Frame(self.settings_page)
+        top.pack(fill="x", pady=(px(20), px(16)))
+        ttk.Label(top, text="설정", style="H1.TLabel").pack(side="left")
+        self.settings_close_btn = self._button(top, "돌아가기", self.close_settings, "Line.TButton", "back")
+        self.settings_close_btn.pack(side="right")
+
+        ttk.Label(self.settings_page, text="업데이트", style="H2.TLabel").pack(anchor="w", pady=(0, px(8)))
+        self.auto_update_var = tk.BooleanVar(value=bool(self._update_prefs.auto_check_enabled))
+        self.auto_update_check = ttk.Checkbutton(self.settings_page, text="시작 시 업데이트 확인",
+                                                 variable=self.auto_update_var, command=self.on_toggle_auto_update)
+        self.auto_update_check.pack(fill="x")
+        ttk.Label(self.settings_page, text="꺼도 안전 확인을 위해 한 번 접속합니다", style="Muted.TLabel").pack(anchor="w")
+        tk.Frame(self.settings_page, height=1, bg=self.kit.theme.line).pack(fill="x", pady=px(12))
+        row = ttk.Frame(self.settings_page)
+        row.pack(fill="x")
+        ttk.Label(row, text=f"지금 버전 {APP_VERSION}", style="Strong.TLabel").pack(side="left")
+        self.update_btn = self._button(row, "업데이트 확인", self.check_updates, "Line.TButton", "retry")
+        self.update_btn.pack(side="right")
+        self.clear_suppression_btn = self._button(row, "알림 숨김 해제", self.clear_update_suppression, "Bare.TButton")
+        self._refresh_update_suppression_ui()
+        self.settings_status = ttk.Label(self.settings_page, textvariable=self.status_var, style="Muted.TLabel")
+        self.settings_status.pack(anchor="w", pady=(px(16), 0))
+        self.storage_warning = ttk.Label(self.settings_page, style="Danger.TLabel", justify="left")
+
+    def open_settings(self):
+        self.main.pack_forget()
+        self.settings_page.pack(fill="both", expand=True)
+        self.settings_close_btn.focus_set()
+
+    def close_settings(self):
+        if self.kit is not None and self.settings_page.winfo_manager():
+            self.settings_page.pack_forget()
+            self.main.pack(fill="both", expand=True)
+            self.settings_btn.focus_set()
+
+    # --- 창 크기와 상태에 맞추기 ---
+
+    def _on_window_resize(self, event):
+        if event.widget is self.root and (event.width, event.height) != self._window_size:
+            self._window_size = (event.width, event.height)
+            self._fit_window()
+
+    def _fit_window(self):
+        """작은 창에서는 그림, 파일 위치, 배너 순서로 자리를 줄여 코드 칸을 남긴다."""
+        px, (width, height) = self.px, self._window_size
+        roomy = height >= px(600)
+        self.title_label.configure(style="Title.Band.TLabel" if roomy else "H1.Band.TLabel")
+        if roomy:
+            self.path_label.pack(anchor="w", pady=(px(8), 0))
+        else:
+            self.path_label.pack_forget()
+        combo_width = 34 if width >= px(760) else 16
+        if self.recent_combo.cget("width") != combo_width:
+            self.recent_combo.configure(width=combo_width)
+            self._refresh_recent_combo()
+        if roomy and width >= px(860):
+            self.disc_label.configure(image=self.kit.disc(px(190)))
+            self.disc_label.place(in_=self.header_left, relx=1, rely=0.5, anchor="e")
+            self.disc_label.lift()
+        else:
+            self.disc_label.place_forget()
+        if width >= px(760):
+            self.save_caption.pack(side="right", padx=(px(12), px(8)), after=self.doc_btn)
+        else:
+            self.save_caption.pack_forget()
+        self._ad_max_h = px(60) if height >= px(540) else px(44)
+        self._update_ad_banner_image(width)
+        self.settings_page.configure(padding=(max(px(28), (width - px(680)) // 2), 0))
+        for label in (self.guide_text, self.guide_note, self.storage_warning):
+            label.configure(wraplength=min(px(560), width - px(80)))
+        self._refresh_header()
+
+    def _refresh_header(self):
+        """곡 이름, 조성, 빠르기. 긴 이름은 오른쪽 단추를 밀지 않게 줄인다."""
+        width = self.header_left.winfo_width() - (self.px(200) if self.disc_label.winfo_manager() else 0)
+        shown = bool(self.result.get("segments")) and not self.running
+        path = (self.result_input if shown else self._analyzing_input) or self.last_input or ""
+        name = os.path.splitext(os.path.basename(path))[0] if path else "음원을 열어 주세요"
+        big = self.kit.title if self._window_size[1] >= self.px(600) else self.kit.h1
+        self.title_label.configure(text=ui_kit.elide(name, big, width))
+        self.path_label.configure(text=ui_kit.elide(path, self.kit.small, width, middle=True))
+        key = _key_text(self.result) if shown else ""
+        if key:
+            self.key_label.configure(text=key)
+            self.key_label.pack(side="left", padx=(0, self.px(10)), before=self.meta_label)
+        else:
+            self.key_label.pack_forget()
+        if shown:
+            tempo = self.result.get("tempo", 0.0)
+            bpm = f"{_format_bpm(tempo)} BPM" if tempo > 0 else "BPM 감지 실패"
+            meta = f"{bpm}  ·  {_format_time(self.result.get('duration', 0.0))}"
+        else:
+            meta = "" if path else "mp3, wav, flac, ogg"
+        self.meta_label.configure(text=meta)
+
+    def _result_is_for_selection(self) -> bool:
+        """지금 보이는 결과가 고른 파일의 것인가."""
+        same = [os.path.normcase(os.path.abspath(p)) for p in (self.last_input, self._result_source()) if p]
+        return bool(self.result.get("segments")) and len(set(same)) <= 1
+
+    def _analyze_label(self) -> str:
+        return "다시 분석" if self._result_is_for_selection() else "분석 시작"
+
+    def toggle_view(self):
+        self._show_as_text = not self._show_as_text
+        self._refresh_view()
+
+    def _refresh_view(self):
+        """지금 상태에 맞는 본문을 앞에 놓고, 다음에 누를 단추 하나만 분홍으로 칠한다."""
+        if self.kit is None:
+            return
+        has_result, idle = bool(self.result.get("segments")), not self.busy
+        current = self._result_is_for_selection()
+        self._refresh_header()
+
+        self.analyze_btn.configure(text=self._analyze_label())
+        for btn, icon, wanted, usual in (
+                (self.open_btn, "folder", not self.last_input, "Band.Line.TButton"),
+                (self.analyze_btn, "retry" if current else "play",
+                 self.last_input and not current and not self.running, "Line.TButton"),
+                (self.midi_btn, "music", current and idle, "Soft.TButton")):
+            style = ("Band.Primary.TButton" if "Band" in usual else "Primary.TButton") if wanted else usual
+            btn.configure(style=style, image=self._button_icon(icon, style))
+        on, off = (self.cancel_btn, self.analyze_btn) if self.running else (self.analyze_btn, self.cancel_btn)
+        if not on.winfo_manager():
+            had_focus = str(self.root.tk.call("focus")) == str(off)
+            on.pack(side="right", before=off)
+            off.pack_forget()
+            if had_focus:
+                on.focus_set()
+        self.sevenths_check.state(["!disabled"] if idle else ["disabled"])
+
+        if self.running:
+            self.progress.pack(fill="x", padx=(self.px(28), self.px(24)), pady=(self.px(4), 0), after=self.tools)
+        else:
+            self.progress.pack_forget()
+        if has_result and not current and not self.running:
+            self.result_banner.pack(fill="x", padx=(self.px(28), self.px(24)), pady=(self.px(4), 0), after=self.tools)
+        else:
+            self.result_banner.pack_forget()
+
+        if self.running or has_result:
+            self.view_btn.pack(side="left", padx=(self.px(8), 0))
+            other = "진행 상황 보기" if self.running else "카드로 보기"
+            self.view_btn.configure(text=other if self._show_as_text else "글로 보기",
+                                    image=self._button_icon("cards" if self._show_as_text else "list", "Bare"))
+        else:
+            self.view_btn.pack_forget()
+        if has_result:
+            found = next((x for x in self.result.get("report_lines") or () if x.startswith("감지된 흔한 코드 패턴:")), "")
+            note = [f"조성 확신도 {self.result.get('confidence', 0.0):.2f}", found]
+            self.cards.show([(c, f"{_format_time(t0)} - {_format_time(t1)}") for c, t0, t1 in self.result["segments"]],
+                            "  ·  ".join(x for x in note if x)
+                            + "\n자동으로 분석한 참고용 근사치라서 실제 코드와 다를 수 있습니다.")
+
+        if self.running:
+            title, text, note = "분석하고 있어요", self.status_var.get(), "곡 길이에 따라 수십 초 걸릴 수 있습니다."
+        elif self.last_input:
+            title = "분석할 준비가 됐어요"
+            text, note = "[분석 시작]을 누르면 조성과 빠르기, 코드 진행을 찾습니다.", ""
+        else:
+            title, text = "음원을 여기에 끌어다 놓으세요", "[음원 열기]로 골라도 됩니다."
+            note = ("음원은 이 PC 안에서만 분석하고 밖으로 보내지 않습니다.\n"
+                    "결과는 참고용 근사치이며, 파일은 저장 단추를 눌렀을 때만 만듭니다.")
+        self.guide_title.configure(text=title)
+        self.guide_text.configure(text=text)
+        self.guide_note.configure(text=note)
+        if note:
+            self.guide_note.pack(pady=(self.px(14), 0))
+        else:
+            self.guide_note.pack_forget()
+        if self._show_as_text and (self.running or has_result):
+            front = self.text
+        else:
+            front = self.cards if has_result and not self.running else self.guide
+        (front.frame if front is self.text else front).tkraise()
+        if self.running and front is self.guide:  # 가운데에 같은 글이 크게 나온다
+            self.status_label.pack_forget()
+        else:
+            self.status_label.pack(side="left", fill="x", expand=True)
+        self.text.configure(takefocus=front is self.text)
+        self.cards.canvas.configure(takefocus=front is self.cards)
+
+    def _color_status(self):
+        """못 한 일은 붉은 글자로 알린다. 분석 중에는 가운데 안내에도 같은 글을 보인다."""
+        text = self.status_var.get()
+        failed = any(word in text for word in ("못", "실패", "찾을 수 없", "지원하지 않"))
+        style = "Danger.TLabel" if failed else "Muted.TLabel"
+        self.status_label.configure(style=style)
+        self.settings_status.configure(style=style)
+        if self.running:
+            self.guide_text.configure(text=text)
+
     def _warn_settings_not_saved(self):
+        self.storage_warning.configure(
+            text=f"설정과 최근 분석을 저장할 수 없습니다. 이 폴더에 파일을 만들 수 있는지 확인해 주세요.\n{self._config_dir}")
+        self.storage_warning.pack(anchor="w", pady=(self.px(12), 0))
         self.dialog("설정 저장 안 됨", "설정과 최근 분석을 저장할 수 없습니다",
                     "분석과 내보내기는 그대로 할 수 있지만, 앱을 닫으면 설정과 최근 분석 목록이 남지 않습니다.\n\n"
                     f"아래 폴더에 파일을 만들 수 있는지(쓰기 권한, 남은 공간) 확인해 주세요.\n{self._config_dir}",
                     [("확인", None)])
 
     def _on_adbar_configure(self, event):
-        width = getattr(event, "width", 0)
-        if width >= 200 and abs(width - getattr(self, "_ad_banner_last_w", 0)) >= 16:
-            self._update_ad_banner_image(width)
+        self._update_ad_banner_image(event.width)
 
     def _update_ad_banner_image(self, container_width: int):
-        badge_reserve = self.px(64)
-        max_w = max(self.px(200), int(container_width) - badge_reserve)
-        max_h = self.px(64)
-        photo = _render_banner_photo(self.root, self._ad_banner_path, max_w, max_h)
-        self._ad_banner_last_w = int(container_width)
-        if photo is not None:
-            self._ad_banner_photo = photo
-            self.ad_banner_label.config(image=photo, text=OFFCUT_ALT_TEXT, compound="none")
-        else:
-            self._ad_banner_photo = None
-            self.ad_banner_label.config(image="", text=OFFCUT_ALT_TEXT)
-
-    def _show_welcome_text(self):
-        self.clear()
-        self.append(
-            "음원 코드/조성 분석기\n"
-            "─────────────────────────────────────\n"
-            "1. [음원 파일 열기] 버튼으로 파일을 선택하거나 창 안으로 끌어다 놓고\n"
-            "2. [▶ 분석 시작] 버튼을 누르면 분석이 시작됩니다.\n\n"
-            "지원 형식: mp3 / wav / flac / ogg\n"
-            "분석이 끝나면 조성(스케일), BPM, 코드 진행이 여기에 표시됩니다.\n"
-            "파일은 자동으로 만들어지지 않고, 필요할 때만 버튼으로 저장하세요:\n"
-            "  📄 문서 내보내기 — 분석 결과 텍스트(.txt)\n"
-            "  🖼 이미지 저장 — 코드 타임라인 그림(.png)\n"
-            "  🎹 MIDI 저장 — 코드 진행 미디(.mid)\n\n"
-            "음원은 이 PC 안에서만 분석하며 외부로 보내지 않습니다.\n"
-            "※ 결과는 참고용 근사치입니다.\n"
-        )
+        wanted = (int(container_width) // 16, self._ad_max_h, self._ad_banner_path)
+        if container_width < 200 or wanted == self._ad_banner_last:
+            return
+        self._ad_banner_last = wanted
+        photo = _render_banner_photo(self.root, self._ad_banner_path, container_width - self.px(80), self._ad_max_h)
+        self._ad_banner_photo = photo
+        self.ad_banner_label.config(image=photo or "", text=OFFCUT_ALT_TEXT)
 
     # --- 설정·상태 저장/복원 ---
 
     def _apply_saved_geometry(self):
         min_w, min_h = self.px(640), self.px(420)
-        default_w, default_h = self.px(760), self.px(560)
+        default_w, default_h = self.px(960), self.px(700)
         geom = self._state.get("window_geometry")
         screen_w = max(min_w, self.root.winfo_screenwidth())
         screen_h = max(min_h, self.root.winfo_screenheight())
@@ -1441,7 +1638,9 @@ class App:
                     return
             self.root.geometry(f"{w}x{h}")
         else:
-            self.root.geometry(f"{default_w}x{default_h}")
+            w = max(min_w, min(default_w, screen_w - self.px(40)))
+            h = max(min_h, min(default_h, screen_h - self.px(120)))
+            self.root.geometry(f"{w}x{h}")
 
     def _capture_window_geometry(self):
         if getattr(self, "_state", None) is None:
@@ -1525,11 +1724,17 @@ class App:
     # --- 최근 분석 목록 ---
 
     def _recent_label(self, entry: dict) -> str:
-        name = shorten_middle(os.path.basename(entry.get("path", "")), 36)
-        key = _key_text(entry) or "조성 없음"
-        bpm = _format_bpm(entry.get("tempo", 0.0))
-        dur = _format_time(entry.get("duration", 0.0))
-        return f"{name} — {key} · {bpm} BPM · {dur}"
+        """이름 — 조성 · 빠르기 · 길이. 칸이 좁으면 길이, 빠르기 순서로 빼고 이름을 줄인다."""
+        font = self.kit.small
+        room = font.measure("0") * int(self.recent_combo.cget("width"))
+        details = [_key_text(entry) or "조성 없음", f"{_format_bpm(entry.get('tempo', 0.0))} BPM",
+                   _format_time(entry.get("duration", 0.0))]
+        while len(details) > 1 and room - font.measure(" — " + " · ".join(details)) < self.px(80):
+            details.pop()
+        rest = " — " + " · ".join(details)
+        name = ui_kit.elide(os.path.basename(entry.get("path", "")), font,
+                            max(self.px(50), room - font.measure(rest)), middle=True)
+        return ui_kit.elide(name + rest, font, room)
 
     def _refresh_recent_combo(self):
         combo = getattr(self, "recent_combo", None)
@@ -1583,7 +1788,6 @@ class App:
         }
         self.result_input = path
         self.last_input = path
-        self.path_var.set(shorten_middle(path))
         self._result_id = getattr(self, "_result_id", 0) + 1
         self.progress["value"] = 100
         self.folder_btn.pack_forget()
@@ -1726,7 +1930,7 @@ class App:
         summary = f" ({' · '.join(meta)})" if meta else ""
         if self.last_input and src and os.path.normcase(os.path.abspath(self.last_input)) != os.path.normcase(os.path.abspath(src)):
             sel_name = shorten_middle(os.path.basename(self.last_input), 32)
-            banner_var.set(f"표시 중인 결과: {name}{summary}  —  선택 파일: {sel_name} ([▶ 분석 시작] 전)")
+            banner_var.set(f"표시 중인 결과: {name}{summary}  —  선택 파일: {sel_name} ([분석 시작] 전)")
         else:
             banner_var.set(f"표시 중인 결과: {name}{summary}")
 
@@ -1824,13 +2028,16 @@ class App:
         self._active_dialog = win
         try:
             win.withdraw()
-            win.title(title)
+            if self.kit is None:
+                win.title(title)
+            else:
+                self.kit.popup(win, title)
             win.transient(self.root)
             win.resizable(False, False)
             wrap = self.px(440)
-            frame = ttk.Frame(win, padding=16)
+            frame = ttk.Frame(win, padding=self.px(24))
             frame.pack(fill="both", expand=True)
-            ttk.Label(frame, text=heading, font=("Malgun Gothic", 11, "bold"),
+            ttk.Label(frame, text=heading, style="H2.TLabel",
                       wraplength=wrap, justify="left").pack(anchor="w")
 
             closed = False
@@ -1856,20 +2063,20 @@ class App:
 
             # 하단 버튼 바를 본문보다 먼저 배치해 긴 본문에도 버튼이 밀려나지 않게 한다
             row = ttk.Frame(frame)
-            row.pack(side="bottom", fill="x", pady=(16, 0))
+            row.pack(side="bottom", fill="x", pady=(self.px(22), 0))
 
             est_lines = _estimate_lines(body)
             if est_lines > self.SCROLL_BODY_THRESHOLD:
                 body_box = ScrolledText(frame, height=min(self.MAX_DIALOG_BODY_LINES, est_lines),
-                                        width=52, wrap="word", font=("Malgun Gothic", 9))
+                                        width=52, wrap="word")
                 body_box.insert("1.0", body)
                 body_box.config(state="disabled")
-                body_box.pack(fill="both", expand=True, pady=(8, 0))
+                body_box.pack(fill="both", expand=True, pady=(self.px(10), 0))
             else:
-                ttk.Label(frame, text=body, wraplength=wrap, justify="left").pack(anchor="w", pady=(8, 0))
+                ttk.Label(frame, text=body, wraplength=wrap, justify="left").pack(anchor="w", pady=(self.px(10), 0))
 
             if detail:
-                box = ScrolledText(frame, height=8, width=50, wrap="word", font=("Consolas", 9))
+                box = ScrolledText(frame, height=8, width=50, wrap="word")
                 box.insert("1.0", detail)
                 box.config(state="disabled")
 
@@ -1880,14 +2087,17 @@ class App:
                     else:
                         box.pack(fill="both", expand=True, pady=(12, 0))
                         more.config(text="자세히 닫기")
-                more = ttk.Button(row, text="자세히 보기", command=toggle)
+                more = ttk.Button(row, text="자세히 보기", command=toggle, style="Bare.TButton")
                 more.pack(side="left")
 
             btn = None
+            names = [label for label, _ in buttons]
+            main_label = self.INSTALL_LABEL if self.INSTALL_LABEL in names else names[0]
             for label, callback in reversed(buttons):
-                btn = ttk.Button(row, text=label, command=lambda cb=callback: close(cb))
+                btn = ttk.Button(row, text=label, command=lambda cb=callback: close(cb),
+                                 style="Primary.TButton" if label == main_label else "Line.TButton")
                 btn.bind("<Return>", lambda e: e.widget.invoke())
-                btn.pack(side="right", padx=(6, 0))
+                btn.pack(side="right", padx=(self.px(2), 0))
             if btn is not None:
                 btn.focus_set()  # 마지막에 만든 것이 첫 버튼
             win.bind("<Escape>", lambda e: close(on_close))
@@ -2039,7 +2249,7 @@ class App:
         새 분석이 성공할 때까지 이전 분석 결과와 내보내기 기능은 유지한다.
         """
         self.last_input = path
-        self.path_var.set(shorten_middle(path))
+        self.close_settings()
         state_note = ""
         if getattr(self, "_state", None) is not None:
             parent = os.path.dirname(os.path.abspath(path))
@@ -2052,9 +2262,11 @@ class App:
         if not self.result.get("segments"):
             self.progress["value"] = 0
             self.folder_btn.pack_forget()
-            self.status_var.set("파일 선택됨 — [▶ 분석 시작] 버튼을 누르세요" + state_note)
+            self.status_var.set("파일 선택됨 — [분석 시작] 버튼을 누르세요" + state_note)
+        elif self._result_is_for_selection():
+            self.status_var.set("이미 결과가 있는 곡입니다 — [다시 분석]을 누르면 새로 분석합니다" + state_note)
         else:
-            self.status_var.set("파일 선택됨 — [▶ 분석 시작]을 누르면 새 곡을 분석합니다 (이전 결과 유지 중)" + state_note)
+            self.status_var.set("파일 선택됨 — [분석 시작]을 누르면 새 곡을 분석합니다 (이전 결과 유지 중)" + state_note)
 
     def refresh_buttons(self):
         """버튼 상태는 현재 작업 상태 하나에서만 정한다."""
@@ -2073,6 +2285,7 @@ class App:
         if clear_recent_btn is not None:
             has_recent = bool(self._recent)
             clear_recent_btn.config(state=state(idle and has_recent))
+        self._refresh_view()
 
     def on_analyze(self):
         if self._update_installing or self.busy or not self.last_input:
@@ -2170,7 +2383,7 @@ class App:
             self._update_result_banner()
             self.progress["value"] = 100
             self.status_var.set(f"완료 — {note}" if note else
-                                "완료 — 필요하면 내보내기 버튼으로 문서/이미지/MIDI를 저장하세요")
+                                "완료 — 필요하면 문서, 이미지, MIDI로 저장하세요")
         else:
             if backup is not None:
                 self.result, self.result_input, self._result_id, self._rendered_result_text = backup
@@ -2185,9 +2398,9 @@ class App:
                 self.progress["value"] = 0
             suffix = " (이전 분석 결과를 유지했습니다)" if backup is not None else ""
             if active.get("cancelled"):
-                self.status_var.set(f"분석을 중단했습니다 — 다시 하려면 [▶ 분석 시작]을 누르세요{suffix}")
+                self.status_var.set(f"분석을 중단했습니다 — 다시 하려면 [{self._analyze_label()}]을 누르세요{suffix}")
             else:
-                self.status_var.set(f"분석 실패 — [▶ 분석 시작]으로 다시 시도할 수 있습니다{suffix}")
+                self.status_var.set(f"분석 실패 — [{self._analyze_label()}]으로 다시 시도할 수 있습니다{suffix}")
                 raw = active.get("error") or "코드 구간을 찾지 못했습니다."
                 cause, action = explain_failure(raw)
                 failed_name = shorten_middle(os.path.basename(analyzed_path or ""), 40) or "선택한 파일"
@@ -2308,7 +2521,7 @@ class App:
                 "다시 저장할 수 없습니다",
                 "현재 선택된 곡이 바뀌었습니다",
                 f"저장에 실패했던 '{name}'의 분석 결과가 현재 화면의 곡과 달라 재시도를 취소했습니다.\n\n"
-                "현재 곡을 저장하려면 상단의 내보내기 버튼을 다시 눌러 주세요.",
+                "현재 곡을 저장하려면 아래쪽 저장 버튼을 다시 눌러 주세요.",
                 [("닫기", None)],
             )
             return
@@ -2329,7 +2542,8 @@ class App:
         else:
             self.last_saved = path
             self.status_var.set(f"{label} 저장 완료: {shorten_middle(os.path.basename(path), 40)}")
-            self.folder_btn.pack(side="right", padx=(0, 6))
+            before = {} if self.kit is None else {"before": self.status_label}  # 좁으면 단추 말고 글이 줄을 바꾼다
+            self.folder_btn.pack(side="right", **before)
         self._show_pending_update()
 
     def open_saved_folder(self):
@@ -2501,7 +2715,7 @@ class App:
             if info.get("latest") and not info.get("required"):
                 buttons.append(("7일 동안 안 보기", self._snooze_and_cancel_update))
                 buttons.append(("이 버전 건너뛰기", lambda v=str(info["latest"]): self._skip_and_cancel_update(v)))
-            buttons.append(("업데이트하고 다시 시작", self._install_update))
+            buttons.append((self.INSTALL_LABEL, self._install_update))
             self.dialog("업데이트 준비 완료", "새 버전으로 업데이트할까요?",
                         "\n\n".join(body_parts),
                         buttons,
@@ -2577,33 +2791,22 @@ class App:
 
 
 def main():
-    if sys.platform == "win32":
-        try:  # 창을 만들기 전에 설정해야 배율이 맞는다
-            from ctypes import windll
-            windll.shcore.SetProcessDpiAwareness(1)  # 고해상도 화면에서 흐릿함 방지
-        except (AttributeError, OSError):
-            pass
+    ui_kit.prepare_process()
     config_dir = default_config_dir()
     analyze.app_cache_dir = str(config_dir / "numba-cache")
     cli_files = [a for a in sys.argv[1:] if not a.startswith("-") or os.path.isfile(a)]
     instance = SingleInstance()
     root = tk.Tk()
+    root.withdraw()  # 다 만든 뒤에 보여 준다
     if not instance.acquire():
-        root.withdraw()
         if not send_to_running_instance(config_dir, cli_files):
-            messagebox.showinfo("이미 실행 중입니다",
-                                "음원 코드/조성 분석기가 이미 열려 있습니다.\n\n"
-                                "작업 표시줄에서 열려 있는 창을 선택한 뒤 [음원 파일 열기]로 파일을 불러와 주세요.")
+            ui_kit.show_notice(root, "이미 열려 있습니다",
+                               "작업 표시줄에서 열려 있는 창을 선택한 뒤 [음원 열기]로 파일을 불러와 주세요.")
         root.destroy()
         return
-    icon_root = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
-    icon_dir = os.path.join(icon_root, "assets", "brand")
-    if sys.platform == "win32":
-        root.iconbitmap(default=os.path.join(icon_dir, "app.ico"))
-    else:
-        root._brand_icon = tk.PhotoImage(file=os.path.join(icon_dir, "app.png"))
-        root.iconphoto(True, root._brand_icon)
+    ui_kit.set_window_icon(root)
     App(root, config_dir=config_dir, startup_files=cli_files)
+    root.deiconify()
     try:
         root.mainloop()
     finally:

@@ -29,6 +29,7 @@
 | scipy | 1.18.1 | BSD-3-Clause | 신호 처리 · <https://github.com/scipy/scipy> |
 | soundfile | 0.14.0 | BSD-3-Clause | 오디오 읽기 · <https://github.com/bastibe/python-soundfile> |
 | matplotlib | 3.11.2 | Matplotlib License (PSF 기반) | 코드 타임라인 PNG · <https://github.com/matplotlib/matplotlib> |
+| pillow | 13.0.0 | MIT-CMU (HPND) | 화면의 그림과 배너 · <https://github.com/python-pillow/Pillow> |
 | audioread | 3.1.0 | MIT | 오디오 읽기 대체 경로 · <https://github.com/beetbox/audioread> |
 | midiutil | 1.2.1 | MIT | MIDI 저장 · <https://github.com/MarkCWirt/MIDIUtil> |
 
@@ -68,7 +69,6 @@
 | kiwisolver | BSD-3-Clause | <https://github.com/nucleic/kiwi> |
 | cycler | BSD-3-Clause | <https://github.com/matplotlib/cycler> |
 | fontTools | MIT | <https://github.com/fonttools/fonttools> |
-| Pillow | MIT-CMU (HPND) | <https://github.com/python-pillow/Pillow> |
 | pyparsing | MIT | <https://github.com/pyparsing/pyparsing> |
 | python-dateutil | Apache-2.0 / BSD-3-Clause | <https://github.com/dateutil/dateutil> |
 | six | MIT | <https://github.com/benjaminp/six> |
@@ -76,7 +76,8 @@
 | DejaVu · STIX 글꼴 (matplotlib에 포함) | Bitstream Vera 계열 / STIX Font License | <https://dejavu-fonts.github.io/License.html>, <https://www.stixfonts.org> |
 | setuptools | MIT | <https://github.com/pypa/setuptools> |
 | standard-aifc, standard-sunau, standard-chunk, audioop-lts (Python 3.13 빌드만) | PSF-2.0 | <https://github.com/youknowone/python-deadlib>, <https://github.com/AbstractUmbra/audioop> |
-| Lucide 아이콘 (앱 아이콘) | ISC | `assets/brand/LUCIDE-LICENSE.txt` |
+| Lucide 아이콘 (화면 안 작은 그림 `assets/ui/`) | ISC | `assets/brand/LUCIDE-LICENSE.txt` |
+| Pretendard 1.3.9 글꼴 (Kil Hyung-jin) | SIL OFL-1.1 | 전문 `fonts/LICENSE`, 원본 그대로 포함 · <https://github.com/orioncactus/pretendard> |
 
 ## 4. LGPL 구성요소 안내
 
