@@ -23,6 +23,7 @@ import sys
 
 import numpy as np
 import scipy.ndimage
+import scipy.signal
 import librosa
 
 # Windows 콘솔(cp949 등)에서 한글이 깨지지 않도록 UTF-8로 강제 설정
@@ -420,6 +421,88 @@ def merge_labels_to_segments(labels, boundary_times):
 
 
 # ---------------------------------------------------------------------------
+# 스테레오 믹스다운 (채널 간 지연 정렬)
+# ---------------------------------------------------------------------------
+
+# 스테레오 와이드닝 등으로 한 채널이 수 ms 지연 복제된 음원을 단순 평균하면
+# 빗살 필터(comb filter) 간섭으로 특정 피치 클래스가 선택적으로 소실되어
+# 예를 들어 C 코드가 Am으로 오인될 수 있다. 채널 간 지연이 뚜렷하면
+# 시간 정렬 후 평균하고, 아니면 일반 평균을 사용한다.
+
+STEREO_ALIGN_MAX_DELAY_SEC = 0.025   # 와이드닝 지연은 보통 5~30ms
+STEREO_ALIGN_MIN_PEAK = 0.45         # 비영 지연 상관 최소값
+STEREO_ALIGN_MIN_GAIN = 0.2          # 영 지연 대비 상관 향상 최소값
+
+
+def estimate_interchannel_lag(a: np.ndarray, b: np.ndarray, sr: int,
+                              max_delay_sec: float = STEREO_ALIGN_MAX_DELAY_SEC,
+                              excerpt_sec: float = 8.0):
+    """두 채널의 지연을 정규화 상호상관으로 추정한다.
+
+    반환 (lag, peak, zero):
+      lag   : scipy.signal.correlate(a, b) 기준 피크 지연(샘플).
+              lag < 0 이면 b 가 a 보다 -lag 샘플 늦음.
+      peak  : 피크 정규화 상관값
+      zero  : 영 지연 정규화 상관값
+    """
+    n = min(len(a), len(b))
+    if n < 256:
+        return 0, 0.0, 0.0
+    excerpt = min(n, int(excerpt_sec * sr))
+    start = max(0, (n - excerpt) // 2)
+    x = np.asarray(a[start:start + excerpt], dtype=np.float64)
+    z = np.asarray(b[start:start + excerpt], dtype=np.float64)
+    x = x - x.mean()
+    z = z - z.mean()
+    denom = float(np.sqrt(np.sum(x * x) * np.sum(z * z)))
+    if denom <= 0:
+        return 0, 0.0, 0.0
+    corr = scipy.signal.correlate(x, z, mode="full", method="fft")
+    lags = scipy.signal.correlation_lags(len(x), len(z), mode="full")
+    corr = corr / denom
+    max_lag = int(max_delay_sec * sr)
+    mask = np.abs(lags) <= max_lag
+    win_corr = corr[mask]
+    win_lags = lags[mask]
+    if len(win_corr) == 0:
+        return 0, 0.0, 0.0
+    peak_idx = int(np.argmax(win_corr))
+    peak = float(win_corr[peak_idx])
+    lag = int(win_lags[peak_idx])
+    zero_idx = int(np.argmax(win_lags == 0))
+    zero = float(win_corr[zero_idx])
+    return lag, peak, zero
+
+
+def aligned_stereo_mean(a: np.ndarray, b: np.ndarray, lag: int) -> np.ndarray:
+    """지연 lag 을 보정한 두 채널의 평균을 반환한다."""
+    if lag < 0:
+        d = -lag  # b 가 늦음 → b 의 앞 d 샘플을 버림
+        n = min(len(a), len(b) - d)
+        return (a[:n] + b[d:d + n]) * 0.5
+    d = lag  # b 가 빠름 → a 의 앞 d 샘플을 버림
+    n = min(len(a) - d, len(b))
+    return (a[d:d + n] + b[:n]) * 0.5
+
+
+def mixdown_mono(y: np.ndarray, sr: int) -> np.ndarray:
+    """다채널 오디오를 모노로 변환한다.
+
+    스테레오이고 채널 간 인위적 지연이 뚜렷하면 정렬 후 평균한다.
+    그 외에는 일반 평균(librosa.to_mono)을 사용한다.
+    """
+    if y.ndim == 1 or (y.ndim == 2 and y.shape[0] == 1):
+        return np.asarray(y).reshape(-1)
+    if y.ndim != 2 or y.shape[0] != 2:
+        return librosa.to_mono(y)
+    a, b = y[0], y[1]
+    lag, peak, zero = estimate_interchannel_lag(a, b, sr)
+    if abs(lag) >= 2 and peak >= STEREO_ALIGN_MIN_PEAK and (peak - zero) >= STEREO_ALIGN_MIN_GAIN:
+        return aligned_stereo_mean(a, b, lag)
+    return librosa.to_mono(y)
+
+
+# ---------------------------------------------------------------------------
 # 메인 분석 루틴
 # ---------------------------------------------------------------------------
 
@@ -443,7 +526,8 @@ def analyze(input_path: str, output_path: str = None, use_sevenths: bool = False
 
     print(f"[1/6] 오디오 로드 중: {input_path}")
     try:
-        y, sr = librosa.load(input_path, sr=None, mono=True)
+        y, sr = librosa.load(input_path, sr=None, mono=False)
+        y = mixdown_mono(y, sr)
     except Exception as e:
         print(f"[오류] 오디오 로드 실패: {e}", file=sys.stderr)
         sys.exit(1)

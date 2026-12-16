@@ -307,6 +307,97 @@ def test_midi_export():
 
 
 # ---------------------------------------------------------------------------
+# 6.7 스테레오 지연 정렬 믹스다운
+# ---------------------------------------------------------------------------
+
+def test_stereo_mixdown():
+    print("\n[6.7] 스테레오 지연 정렬 믹스다운")
+    sr = 44100
+    rng = np.random.default_rng(11)
+    x = rng.standard_normal(sr * 2).astype(np.float32)
+
+    # b 가 a 보다 264샘플(6ms) 늦는 경우
+    d = 264
+    b = np.concatenate([np.zeros(d, dtype=np.float32), x[:-d]])
+    lag, peak, zero = analyze.estimate_interchannel_lag(x, b, sr)
+    check("지연 추정 -264샘플", lag == -d, f"got {lag}")
+    check("피크 상관 ~1.0", peak > 0.95, f"got {peak}")
+    check("영 지연 상관 낮음", abs(zero) < 0.2, f"got {zero}")
+
+    mixed = analyze.mixdown_mono(np.stack([x, b]), sr)
+    naive = (x + b) * 0.5
+    rms_x = float(np.sqrt(np.mean(x ** 2)))
+    check("정렬 믹스다운 에너지 보존",
+          abs(float(np.sqrt(np.mean(mixed ** 2))) / rms_x - 1.0) < 0.05,
+          f"ratio={float(np.sqrt(np.mean(mixed ** 2))) / rms_x:.3f}")
+    check("단순 평균은 에너지 손실(빗살 간섭 확인)",
+          float(np.sqrt(np.mean(naive ** 2))) / rms_x < 0.8,
+          f"ratio={float(np.sqrt(np.mean(naive ** 2))) / rms_x:.3f}")
+    check("정렬 결과 원본과 상관 ~1.0",
+          float(np.corrcoef(mixed, x[:len(mixed)])[0, 1]) > 0.95)
+
+    # 반대 방향 지연(b가 빠름)도 정렬되어야 함
+    b2 = np.concatenate([x[d:], np.zeros(d, dtype=np.float32)])
+    lag2, _, _ = analyze.estimate_interchannel_lag(x, b2, sr)
+    check("반대 방향 지연 추정 +264샘플", lag2 == d, f"got {lag2}")
+    mixed2 = analyze.mixdown_mono(np.stack([x, b2]), sr)
+    check("반대 방향 정렬 상관 ~1.0",
+          float(np.corrcoef(mixed2, x[d:d + len(mixed2)])[0, 1]) > 0.95)
+
+    # 동일 채널은 정렬하지 않음(길이 손실 없음)
+    same = analyze.mixdown_mono(np.stack([x, x]), sr)
+    check("동일 채널은 길이 유지(정렬 생략)", len(same) == len(x),
+          f"{len(same)} vs {len(x)}")
+
+    # 무관한 채널은 정렬하지 않음
+    indep = rng.standard_normal(sr * 2).astype(np.float32)
+    lag3, peak3, zero3 = analyze.estimate_interchannel_lag(x, indep, sr)
+    mixed3 = analyze.mixdown_mono(np.stack([x, indep]), sr)
+    check("무관한 채널은 길이 유지(정렬 생략)", len(mixed3) == len(x),
+          f"peak={peak3:.2f} len={len(mixed3)}")
+
+    # 모노 입력은 그대로
+    mono = analyze.mixdown_mono(x, sr)
+    check("모노 입력 그대로", len(mono) == len(x) and np.allclose(mono, x))
+
+
+def test_stereo_delay_chord_integration():
+    print("\n[6.8] 지연 스테레오 C 코드 통합 (C → Am 오인 회귀)")
+    sr = 22050
+    duration = 4.0
+    t = np.arange(int(sr * duration)) / sr
+    # C 코드(C4 E4 G4) + 클릭 트랙
+    mono = (0.3 * np.sin(2 * np.pi * 261.63 * t)
+            + 0.3 * np.sin(2 * np.pi * 329.63 * t)
+            + 0.3 * np.sin(2 * np.pi * 392.00 * t)).astype(np.float32)
+    for beat in range(int(duration * 2) + 1):
+        start = int(beat * 0.5 * sr)
+        length = int(0.02 * sr)
+        if start + length <= len(mono):
+            mono[start:start + length] += 0.5 * np.hanning(length) * np.random.default_rng(beat).standard_normal(length).astype(np.float32)
+    d = int(0.006 * sr)  # 6ms 지연
+    right = np.concatenate([np.zeros(d, dtype=np.float32), mono[:-d]])
+    stereo = np.stack([mono, right])
+
+    aligned = analyze.mixdown_mono(stereo, sr)
+    chroma_aligned = analyze.extract_enhanced_chroma(aligned, sr)
+    naive = (mono + right) * 0.5
+    chroma_naive = analyze.extract_enhanced_chroma(naive, sr)
+
+    mid = chroma_aligned.shape[1] // 2
+    names, templates = analyze.build_templates(use_sevenths=False)
+    vec = chroma_aligned[:, mid].reshape(12, 1)
+    prob = analyze.chord_probabilities(vec, templates)
+    check("정렬 믹스다운 중앙 프레임 → C", names[int(prob[:, 0].argmax())] == "C",
+          f"got {names[int(prob[:, 0].argmax())]}")
+    vec_n = chroma_naive[:, mid].reshape(12, 1)
+    prob_n = analyze.chord_probabilities(vec_n, templates)
+    check("단순 평균은 C 가 아니거나 불안정(버그 재현 확인)",
+          names[int(prob_n[:, 0].argmax())] != "C" or prob_n[:, 0].max() < prob[:, 0].max(),
+          f"naive={names[int(prob_n[:, 0].argmax())]}")
+
+
+# ---------------------------------------------------------------------------
 # 7. 에러 처리
 # ---------------------------------------------------------------------------
 
@@ -349,6 +440,8 @@ def main():
     test_smoothing()
     test_pattern_detection()
     test_beat_tracking()
+    test_stereo_mixdown()
+    test_stereo_delay_chord_integration()
     test_end_to_end()
     test_midi_export()
     test_error_handling()
