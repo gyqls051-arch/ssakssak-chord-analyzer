@@ -75,6 +75,42 @@ _RELEASE_URL_RE = re.compile(
 DONE = object()  # 작업 완료 신호
 
 
+def warmup_audio_pipeline():
+    """백그라운드에서 numba JIT 콜드 컴파일을 미리 치른다.
+
+    PyInstaller exe 에서는 numba 캐시가 없는 첫 실행 때 librosa JIT 컴파일에
+    수십 초가 걸려 첫 분석이 매우 느려진다. 창이 뜬 뒤 사용자가 파일을 고르는
+    동안 작은 합성 신호로 같은 코드 경로(하모닉 분리·CQT·nn_filter·비트·Viterbi)를
+    한 번 실행해 두면 첫 분석 체감 속도가 크게 빨라진다. 캐시가 이미 따뜻하면
+    1초 미만으로 끝나고, 실패해도 앱 동작에 영향이 없다.
+    """
+    try:
+        import numpy as np
+        sr = analyze.ANALYSIS_SAMPLE_RATE
+        t = np.arange(int(sr * 2.0)) / sr
+        y = (0.1 * np.sin(2 * np.pi * 261.63 * t)
+             + 0.1 * np.sin(2 * np.pi * 329.63 * t)
+             + 0.1 * np.sin(2 * np.pi * 392.0 * t)).astype(np.float32)
+        rng = np.random.default_rng(0)
+        for beat in range(4):
+            start = int(beat * 0.5 * sr)
+            n = int(0.02 * sr)
+            if start + n <= len(y):
+                y[start:start + n] += 0.4 * np.hanning(n) * rng.standard_normal(n).astype(np.float32)
+        chroma = analyze.extract_enhanced_chroma(y, sr)
+        boundaries, _tempo = analyze.compute_beat_frames(y, sr, chroma.shape[1])
+        seg = analyze.aggregate_chroma(chroma, boundaries)
+        names, templates = analyze.build_templates(True)
+        analyze.decode_chords(seg, names, templates)
+    except Exception:
+        pass
+
+
+def start_pipeline_warmup():
+    """분석 파이프라인 예열 스레드를 시작한다."""
+    threading.Thread(target=warmup_audio_pipeline, name="pipeline-warmup", daemon=True).start()
+
+
 # --- 외부 주소 ---
 
 def _has_unsafe_url_chars(url) -> bool:
@@ -1103,7 +1139,7 @@ class App:
 
     def __init__(self, root: tk.Tk, config_dir: str | os.PathLike[str] | None = None,
                  *, start_ipc: bool = True, enable_drop: bool = True,
-                 startup_files=()):
+                 startup_files=(), enable_warmup: bool = True):
         self.root = root
         self._config_dir = pathlib.Path(config_dir) if config_dir is not None else default_config_dir()
         self._state_path = self._config_dir / "state.json"
@@ -1291,6 +1327,9 @@ class App:
             self._ipc_server.start()
 
         self._poll_after_id = root.after(100, self.poll_queue)
+
+        if enable_warmup:
+            start_pipeline_warmup()
 
     def _on_adbar_configure(self, event):
         width = getattr(event, "width", 0)

@@ -109,7 +109,8 @@ def _make_real_app(tmp_dir: Path, *, start_ipc: bool = False, enable_drop: bool 
     with mock.patch.object(ssak_update, "check_for_update", side_effect=fake_check), \
             mock.patch.object(gui.UpdateClient, "recover"):
         app = gui.App(root, config_dir=tmp_dir, start_ipc=start_ipc,
-                      enable_drop=enable_drop, startup_files=startup_files)
+                      enable_drop=enable_drop, startup_files=startup_files,
+                      enable_warmup=False)
     root.update_idletasks()
     return root, app, captured_checks
 
@@ -457,7 +458,7 @@ class StatePersistenceTest(unittest.TestCase):
                 root.attributes("-alpha", 0.0)
                 with mock.patch.object(ssak_update, "check_for_update", return_value=None), \\
                      mock.patch.object(gui.UpdateClient, "recover"):
-                    app = gui.App(root, start_ipc=False, enable_drop=False)
+                    app = gui.App(root, start_ipc=False, enable_drop=False, enable_warmup=False)
                 root.update()
 
                 app.set_file({str(song)!r})
@@ -508,7 +509,7 @@ class StatePersistenceTest(unittest.TestCase):
                 root.withdraw()
                 with mock.patch.object(ssak_update, "check_for_update", side_effect=fake_check), \\
                      mock.patch.object(gui.UpdateClient, "recover"):
-                    app = gui.App(root, start_ipc=False, enable_drop=False)
+                    app = gui.App(root, start_ipc=False, enable_drop=False, enable_warmup=False)
                 root.update_idletasks()
 
                 assert app.sevenths_var.get() is False
