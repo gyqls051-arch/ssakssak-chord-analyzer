@@ -142,7 +142,7 @@ class ScreenTest(TempAppTest):
         app.root.update()
         self.assertFalse(app.main.winfo_ismapped())
         for w in (app.auto_update_check, app.update_btn, app.clear_suppression_btn, app.settings_close_btn,
-                  app.storage_warning):
+                  app.storage_warning, app.report_btn):
             self.assertTrue(w.winfo_ismapped())
             self.assertGreaterEqual(w.winfo_width(), w.winfo_reqwidth())
             self.assertLessEqual(w.winfo_rooty() + w.winfo_height(), app.adbar.winfo_rooty())

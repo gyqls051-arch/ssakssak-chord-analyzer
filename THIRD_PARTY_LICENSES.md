@@ -82,7 +82,7 @@
 ## 4. LGPL 구성요소와 소스
 
 libsndfile 1.2.2, mpg123 1.32.9, LAME 3.100(세 가지는 `libsndfile_x64.dll` 하나에 들어 있음)과 libsoxr 0.1.3(`soxr_ext.pyd`)은 고치지 않고 씁니다.
-이 부품들의 소스는 **실행 파일을 받는 같은 릴리스**의 `SsakSsakChordAnalyzer-1.0.2-lgpl-sources.zip`에서 받을 수 있습니다.
+이 부품들의 소스는 **실행 파일을 받는 같은 릴리스**의 `SsakSsakChordAnalyzer-1.0.3-lgpl-sources.zip`에서 받을 수 있습니다.
 묶음에는 원저작자의 소스(함께 묶인 FLAC, Ogg, Vorbis, Opus 포함), DLL 을 만든 vcpkg 빌드 스크립트와 패치, 설정(`libsndfile-binaries`), 파일마다의 SHA256 이 들어 있습니다.
 
 - `libsndfile_x64.dll`: `soundfile` 0.14.0 이 담아 배포하는 파일이며, `bastibe/libsndfile-binaries` 커밋 `a3e6f976`의 파일과 같습니다. vcpkg `2024.12.16`의 포트로 다시 만들 수 있습니다.
