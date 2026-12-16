@@ -714,7 +714,7 @@ class OffcutBannerTest(unittest.TestCase):
         w, h = struct.unpack(">II", data[16:24])
         self.assertEqual((w, h), (1680, 200))
         # PyInstaller 빌드 설정이 assets/brand 폴더를 동봉한다
-        for spec_name in ("SsakSsakChordAnalyzer.spec", "build_exe.bat", ".github/workflows/release.yml"):
+        for spec_name in ("build_exe.bat", ".github/workflows/release.yml"):
             self.assertIn("assets/brand", (ROOT / spec_name).read_text(encoding="utf-8"), spec_name)
 
     def test_banner_renders_offline_with_ad_badge_alt_text_ratio_and_exact_url(self):

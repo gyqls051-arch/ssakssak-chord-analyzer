@@ -1,8 +1,9 @@
 {
-  "latest_version": "1.0.1",
+  "latest_version": "1.0.2",
   "min_supported_version": "1.0.0",
   "killswitch": false,
   "killswitch_message": "",
   "download_url": "https://github.com/gyqls051-arch/ssakssak-chord-analyzer/releases/latest",
-  "release_notes": ""
+  "release_notes": "새 이름 싹싹곡분석과 새 화면, 분석 오류 수정, 라이선스 고지 보완",
+  "release_tag": "v1.0.2"
 }
