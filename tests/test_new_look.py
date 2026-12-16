@@ -80,6 +80,9 @@ class ScreenTest(TempAppTest):
         self.assertEqual(self.on_top(app), "guide")
         self.assertTrue(app.cancel_btn.winfo_ismapped() and app.progress.winfo_ismapped())
         self.assertFalse(app.analyze_btn.winfo_ismapped())
+        app.q.put("[1/6] 오디오 로드 중: C:/아주 긴/위치/a.wav\n")  # 위치는 곡 이름 아래에만 보인다
+        app._drain_queues()
+        self.assertEqual(app.guide_text.cget("text"), "진행 중 (1/6) — 오디오 로드 중")
         app.q.put("[3/6] 비트 감지 중\n")
         app._drain_queues()
         self.assertIn("3/6", app.guide_text.cget("text"))
