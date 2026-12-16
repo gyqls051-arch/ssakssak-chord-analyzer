@@ -19,7 +19,11 @@ librosa 기반으로 mp3/wav 파일을 분석해서 대략적인 코드 진행�
 
 import argparse
 import os
+import pickle
+import secrets
 import sys
+import tempfile
+import threading
 
 import numpy as np
 import scipy.ndimage
@@ -37,6 +41,73 @@ SUPPORTED_EXTS = (".mp3", ".wav", ".flac", ".ogg")
 # 고차 하모닉이 크로마에 추가되지 않아 오히려 잡음이 줄 수 있다.
 # 네이티브 44.1/48kHz 대비 STFT·CQT·HPSS 비용이 절반으로 준다.
 ANALYSIS_SAMPLE_RATE = 22050
+
+# ---------------------------------------------------------------------------
+# numba 캐시 — 쓸 수 있을 때만 쓴다
+# ---------------------------------------------------------------------------
+
+_CACHE_SETUP_LOCK = threading.Lock()
+_cache_setup_done = False
+
+
+def make_numba_cache_optional():
+    """numba 컴파일 캐시를 저장할 수 없는 PC에서도 분석이 되게 한다.
+
+    librosa 는 함수마다 캐시 폴더를 요구해서, 쓸 수 있는 폴더가 하나도 없으면 불러오는 순간
+    RuntimeError 가 나고, 폴더는 있는데 파일만 못 만들면 tempfile 이 거의 끝없이 다시 시도한다.
+    캐시는 속도를 위한 것이므로 못 쓰면 메모리에서 컴파일만 한다 (첫 분석이 느려질 뿐이다).
+    numba 를 불러오는 데 시간이 걸려 앱 시작이 아니라 첫 분석 직전에 부른다.
+    """
+    global _cache_setup_done
+    with _CACHE_SETUP_LOCK:
+        if _cache_setup_done:
+            return
+        import contextlib
+        from numba.core import caching
+
+        def ensure_cache_path(self):
+            path = self.get_cache_path()
+            os.makedirs(path, exist_ok=True)
+            probe = os.path.join(path, f".probe-{secrets.token_hex(8)}")
+            os.close(os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            os.unlink(probe)
+
+        class NoCacheLocator(caching._CacheLocator):
+            """다른 위치를 모두 못 쓸 때의 마지막 후보: 읽을 것도 저장할 곳도 없다."""
+
+            def __init__(self, py_func, py_file):
+                self._py_file = py_file
+                self._lineno = py_func.__code__.co_firstlineno
+
+            def ensure_cache_path(self):
+                raise PermissionError("numba 캐시를 저장할 수 있는 폴더가 없습니다")
+
+            def get_cache_path(self):
+                return os.path.join(tempfile.gettempdir(), "ssakssak-chord-no-cache")
+
+            def get_source_stamp(self):
+                return 0
+
+            def get_disambiguator(self):
+                return str(self._lineno)
+
+            @classmethod
+            def from_function(cls, py_func, py_file):
+                return cls(py_func, py_file)
+
+        @contextlib.contextmanager
+        def ignore_cache_errors(self):
+            # 디스크가 찼거나 캐시 파일이 깨졌어도 새로 컴파일하면 된다
+            try:
+                yield
+            except (OSError, EOFError, pickle.UnpicklingError):
+                pass
+
+        caching._CacheLocator.ensure_cache_path = ensure_cache_path
+        caching.Cache._guard_against_spurious_io_errors = ignore_cache_errors
+        caching.CacheImpl._locator_classes = [*caching.CacheImpl._locator_classes, NoCacheLocator]
+        _cache_setup_done = True
+
 
 # ---------------------------------------------------------------------------
 # 코드 템플릿
@@ -119,6 +190,29 @@ def estimate_key(chroma_mean: np.ndarray):
     return best_key, confidence, scores
 
 
+RELATIVE_KEY_MAX_GAP = 0.06    # 나란한조와 점수 차가 이보다 작으면 둘 다 보여 준다
+
+
+def ambiguous_relative_key(best_key: str, scores: dict) -> str:
+    """나란한조(같은 음을 쓰는 장조·단조)의 점수가 비슷하면 그 이름, 아니면 빈 문자열.
+
+    C-Am-F-G 처럼 두 조가 같은 코드를 쓰면 음 분포만으로는 으뜸음을 가릴 수 없다.
+    """
+    root, quality = best_key.split(" ")
+    shift, other = (9, "Minor") if quality == "Major" else (3, "Major")
+    relative = f"{NOTE_NAMES[(NOTE_NAMES.index(root) + shift) % 12]} {other}"
+    return relative if scores[best_key] - scores[relative] < RELATIVE_KEY_MAX_GAP else ""
+
+
+def key_signature(key: str):
+    """조표를 (개수, 1=샵/-1=플랫, 0=장조/1=단조)로 반환. 나란한조는 조표가 같다."""
+    root, quality = key.split(" ")
+    major_root = (NOTE_NAMES.index(root) + (3 if quality == "Minor" else 0)) % 12
+    sharps = major_root * 7 % 12
+    count, kind = (sharps, 1) if sharps <= 6 else (12 - sharps, -1)
+    return count, kind, int(quality == "Minor")
+
+
 # ---------------------------------------------------------------------------
 # 크로마 추출 (강화 파이프라인)
 # ---------------------------------------------------------------------------
@@ -128,6 +222,7 @@ def extract_enhanced_chroma(y: np.ndarray, sr: int) -> np.ndarray:
 
     1) margin=8 하모닉 분리  2) CQT 크로마  3) nn_filter + median filter
     """
+    make_numba_cache_optional()
     y_harm = librosa.effects.harmonic(y=y, margin=8)
     chroma = librosa.feature.chroma_cqt(y=y_harm, sr=sr)
     # 비국소 필터: 비슷한 프레임끼리 중앙값 집계 → 지나가는 음/희소 노이즈 제거
@@ -242,8 +337,122 @@ def _track_beats_dp(onset_envelope: np.ndarray, bpm: float, frame_rate: float,
     return np.flatnonzero(beats)
 
 
+# 빠르기 추정기는 120 BPM 근처를 선호해 180 을 90 으로, 80 을 160 으로 잡는 일이 많다.
+# 코드는 보통 한 마디(4박)마다 바뀌므로, 추정값의 배수와 코드 길이에서 얻은 빠르기를 후보로 놓고
+# 코드 길이 · 저음(킥) 주기 · 흔한 빠르기를 함께 보아 고른다.
+# 값은 60~200 BPM 합성 음원(리듬 14종, 3박자 포함)으로 맞췄다.
+TEMPO_MIN, TEMPO_MAX = 55.0, 210.0
+TEMPO_RATIOS = (1 / 3, 1 / 2, 2 / 3, 1, 4 / 3, 3 / 2, 2, 3)
+TEMPO_CENTER = 125.0           # 흔한 빠르기의 중심. 한 옥타브 벗어나면 0.5점 감점
+CHORD_BEATS_SCORE = {1: 0.1, 2: 0.6, 3: 0.7, 4: 1.0, 6: 0.9, 8: 0.8, 12: 0.4, 16: 0.5}
+CHORD_FIT_WEIGHT = 3.0
+CHORD_FIT_MIN = 0.4            # 코드 길이가 어느 후보와도 안 맞으면 원래 추정을 그대로 쓴다
+CHORD_TIME_SIGMA = 0.06        # 코드가 바뀐 시각의 오차(초)
+BUSY_BASS_PENALTY = 1.0        # 반 박마다 킥이 나오면 후보가 너무 느리다
+SLOW_BASS_PENALTY = 4.0        # 킥 주기가 두 박이 아니라 네 박이면 후보가 너무 빠르다
+SLOW_BASS_MARGIN = 0.1         # 코드마다 베이스 음이 달라 생기는 차이는 무시한다
+ONSET_SUPPORT_MIN = 0.1        # 그 간격으로 소리가 시작되지 않으면 더 빠르게 바꾸지 않는다
+TEMPO_KEEP_BONUS = 0.4         # 근거가 비슷하면 원래 추정을 바꾸지 않는다
+
+
+def chord_durations(chroma: np.ndarray, frame_rate: float) -> np.ndarray:
+    """비트와 무관하게 약 0.1초 격자에서 잰 코드 길이(초) 목록."""
+    step = max(1, int(round(0.093 * frame_rate)))
+    edges = np.unique(np.append(np.arange(0, chroma.shape[1], step), chroma.shape[1]))
+    if len(edges) < 3:
+        return np.array([])
+    names, templates = build_templates(use_sevenths=False)
+    prob = chord_probabilities(aggregate_chroma(chroma, edges), templates)
+    states = librosa.sequence.viterbi_discriminative(
+        prob, librosa.sequence.transition_loop(len(names), SELF_TRANSITION))
+    changes = np.flatnonzero(np.diff(states)) + 1
+    return np.diff(edges[np.concatenate([[0], changes, [len(states)]])]) / frame_rate
+
+
+def _autocorrelation(x: np.ndarray) -> np.ndarray:
+    """지연(프레임)별 정규화 자기상관. 큰 소리 몇 번이 좌우하지 않게 위를 자른다."""
+    x = np.minimum(x, 3 * x.mean())
+    x = x - x.mean()
+    n = len(x)
+    corr = np.fft.irfft(np.abs(np.fft.rfft(x, 2 * n)) ** 2)[:n] / np.arange(n, 0, -1)
+    return corr / corr[0] if corr[0] > 0 else np.zeros(n)
+
+
+def _peak_near(corr: np.ndarray, lag: float) -> float:
+    center, reach = int(lag), max(1, int(lag * 0.02))
+    if center + reach + 2 >= len(corr):
+        return 0.0
+    return max(0.0, float(corr[max(0, center - reach):center + reach + 2].max()))
+
+
+def _snap_lag(corr: np.ndarray, lag: float) -> float:
+    """지연을 ±3% 안의 자기상관 봉우리로 옮긴다. 봉우리가 없으면 그대로 둔다."""
+    reach = max(2.0, lag * 0.03)
+    low, high = int(lag - reach), int(lag + reach) + 1
+    if low < 1 or high + 1 >= len(corr):
+        return lag
+    i = low + int(np.argmax(corr[low:high + 1]))
+    left, mid, right = corr[i - 1:i + 2]
+    if mid <= 0 or mid < left or mid < right:
+        return lag
+    curve = left - 2 * mid + right
+    return i + (0.5 * (left - right) / curve if curve < 0 else 0.0)
+
+
+def choose_tempo(tempo: float, onset_envelope: np.ndarray, bass_onsets: np.ndarray,
+                 frame_rate: float, durations: np.ndarray) -> float:
+    """추정 빠르기의 절반·두 배 등 후보 가운데 코드 길이와 저음 주기에 가장 맞는 것을 고른다."""
+    if tempo <= 0 or len(durations) < 4:
+        return tempo
+    median = np.median(durations)
+    chord_sec = float(durations[np.abs(durations - median) < 0.15].mean())
+    onset_corr = _autocorrelation(onset_envelope)
+    bass_corr = _autocorrelation(bass_onsets)
+    weights = np.minimum(durations, 8.0)
+
+    best, best_score, best_fit = tempo, -np.inf, 0.0
+    for candidate in [tempo * r for r in TEMPO_RATIOS] + [60.0 * n / chord_sec for n in (2, 4, 8)]:
+        if not TEMPO_MIN <= candidate <= TEMPO_MAX:
+            continue
+        lag = _snap_lag(onset_corr, 60.0 * frame_rate / candidate)
+        candidate = 60.0 * frame_rate / lag
+        if candidate > tempo * 1.03 and _peak_near(onset_corr, lag) < ONSET_SUPPORT_MIN:
+            continue
+        period = 60.0 / candidate
+        beats = np.maximum(1, np.round(durations / period))
+        miss = durations - beats * period
+        value = np.array([CHORD_BEATS_SCORE.get(int(n), 0.1) for n in beats])
+        fit = float((value * np.exp(-0.5 * (miss / CHORD_TIME_SIGMA) ** 2) * weights).sum() / weights.sum())
+        score = (
+            CHORD_FIT_WEIGHT * fit
+            - 0.5 * np.log2(candidate / TEMPO_CENTER) ** 2
+            - BUSY_BASS_PENALTY * _peak_near(bass_corr, lag / 2)
+            - SLOW_BASS_PENALTY * max(
+                0.0, _peak_near(bass_corr, lag * 4) - _peak_near(bass_corr, lag * 2) - SLOW_BASS_MARGIN)
+            + (TEMPO_KEEP_BONUS if abs(candidate / tempo - 1) < 0.03 else 0.0)
+        )
+        best_fit = max(best_fit, fit)
+        if score > best_score:
+            best, best_score = candidate, score
+    return best if best_fit >= CHORD_FIT_MIN else tempo
+
+
+def refine_tempo(beat_times: np.ndarray, tempo: float) -> float:
+    """찾은 비트들에 직선을 맞춰 빠르기를 다듬는다.
+
+    자기상관으로 잰 빠르기는 1% 안팎 어긋나서(150 → 152), 그대로 MIDI 에 쓰면
+    뒤로 갈수록 코드가 한 박씩 밀린다.
+    """
+    if len(beat_times) < 8 or tempo <= 0:
+        return tempo
+    steps = np.diff(beat_times)
+    index = np.concatenate([[0], np.cumsum(np.maximum(1, np.round(steps / np.median(steps))))])
+    refined = 60.0 / np.polyfit(index, beat_times, 1)[0]
+    return float(refined) if abs(refined / tempo - 1) < 0.04 else tempo
+
+
 def compute_beat_frames(y: np.ndarray, sr: int, n_frames: int, hop_length: int = 512,
-                        out_sr: int = None):
+                        out_sr: int = None, chroma: np.ndarray = None):
     """비트 경계 프레임 인덱스와 BPM을 반환. 검출 실패 시 균등 그리드로 대체.
 
     y 는 원본(네이티브) 샘플레이트 신호여야 한다. 클릭/드럼 과도응답은 고역 에너지에
@@ -251,17 +460,27 @@ def compute_beat_frames(y: np.ndarray, sr: int, n_frames: int, hop_length: int =
     out_sr 을 주면 반환 프레임 인덱스만 out_sr/hop_length 그리드(크로마 그리드)로
     변환하고, 비트 추적 자체는 항상 네이티브 레이트에서 수행한다.
     n_frames 와 반환 인덱스는 out_sr 그리드 기준이다.
+    chroma(out_sr 그리드)를 주면 코드 길이를 근거로 절반·두 배 빠르기 오류를 바로잡는다.
     """
     if out_sr is None:
         out_sr = sr
+    make_numba_cache_optional()
+    mel = librosa.feature.melspectrogram(y=y, sr=sr, hop_length=hop_length)
     onset_envelope = librosa.onset.onset_strength(
-        y=y, sr=sr, hop_length=hop_length, aggregate=np.median
+        S=librosa.power_to_db(mel), sr=sr, hop_length=hop_length, aggregate=np.median
     )
     if onset_envelope.any():
         tempo = librosa.feature.tempo(
             onset_envelope=onset_envelope, sr=sr, hop_length=hop_length
         )
         tempo_val = float(np.atleast_1d(tempo)[0])
+        if chroma is not None:
+            bass_bins = librosa.mel_frequencies(n_mels=len(mel), fmin=0, fmax=sr / 2) < 200
+            bass = np.sqrt(mel[bass_bins].sum(axis=0))
+            tempo_val = choose_tempo(
+                tempo_val, onset_envelope, np.maximum(0, np.diff(bass, prepend=bass[:1])),
+                float(sr) / hop_length, chord_durations(chroma, float(out_sr) / hop_length),
+            )
         beat_frames = _track_beats_dp(
             onset_envelope, tempo_val, float(sr) / hop_length
         )
@@ -280,13 +499,24 @@ def compute_beat_frames(y: np.ndarray, sr: int, n_frames: int, hop_length: int =
         grid_times = np.arange(0, duration, FALLBACK_GRID_SEC)
         beat_frames = librosa.time_to_frames(grid_times, sr=out_sr, hop_length=hop_length)
         tempo_val = 0.0
-    elif out_sr != sr:
-        beat_frames = librosa.time_to_frames(beat_times, sr=out_sr, hop_length=hop_length)
+    else:
+        tempo_val = refine_tempo(beat_times, tempo_val)
+        if out_sr != sr:
+            beat_frames = librosa.time_to_frames(beat_times, sr=out_sr, hop_length=hop_length)
 
     boundaries = np.unique(np.clip(
         np.concatenate([[0], np.atleast_1d(beat_frames), [n_frames]]), 0, n_frames
     )).astype(int)
     return boundaries, tempo_val
+
+
+HALF_BEAT_BELOW_BPM = 110.0    # 이보다 느리면 반 박 단위로 코드를 읽는다
+
+
+def halve_segments(boundaries: np.ndarray) -> np.ndarray:
+    """구간마다 가운데 경계를 하나씩 넣는다. 느린 곡에서 두 박짜리 코드가 옆 코드에 묻히지 않게 한다."""
+    middles = (boundaries[:-1] + boundaries[1:]) // 2
+    return np.unique(np.concatenate([boundaries, middles]))
 
 
 def aggregate_chroma(chroma: np.ndarray, boundaries: np.ndarray) -> np.ndarray:
@@ -528,7 +758,8 @@ def analyze(input_path: str, output_path: str = None, use_sevenths: bool = False
     """음원을 분석해서 결과 dict를 반환.
 
     output_path 가 None 이면 파일 저장 없이 분석만 한다 (GUI 내보내기 버튼용).
-    반환: {"segments", "key", "confidence", "duration", "tempo", "report_lines"}
+    반환: {"segments", "key", "key_label", "confidence", "duration", "tempo", "report_lines"}
+    key 는 가장 점수가 높은 조 하나, key_label 은 화면과 문서에 보여 줄 글("C Major 또는 A Minor")이다.
     """
     if not os.path.isfile(input_path):
         print(f"[오류] 파일을 찾을 수 없습니다: {input_path}", file=sys.stderr)
@@ -542,20 +773,23 @@ def analyze(input_path: str, output_path: str = None, use_sevenths: bool = False
         sys.exit(1)
 
     print(f"[1/6] 오디오 로드 중: {input_path}")
+    make_numba_cache_optional()
+    librosa.resample  # 분석 엔진을 불러오다 난 오류를 음원 파일 탓으로 돌리지 않게 미리 부른다
     try:
         y, sr = librosa.load(input_path, sr=None, mono=False)
-        y = mixdown_mono(y, sr)
-        y_native, sr_native = y, sr
-        if sr > ANALYSIS_SAMPLE_RATE:
-            y = librosa.resample(y, orig_sr=sr, target_sr=ANALYSIS_SAMPLE_RATE)
-            sr = ANALYSIS_SAMPLE_RATE
     except Exception as e:
         print(f"[오류] 오디오 로드 실패: {e}", file=sys.stderr)
         sys.exit(1)
 
-    if y is None or len(y) == 0:
+    if y is None or y.size == 0:
         print("[오류] 오디오 데이터가 비어 있습니다.", file=sys.stderr)
         sys.exit(1)
+
+    y = mixdown_mono(y, sr)
+    y_native, sr_native = y, sr
+    if sr > ANALYSIS_SAMPLE_RATE:
+        y = librosa.resample(y, orig_sr=sr, target_sr=ANALYSIS_SAMPLE_RATE)
+        sr = ANALYSIS_SAMPLE_RATE
 
     duration = librosa.get_duration(y=y, sr=sr)
     print(f"       길이: {format_time(duration)} / 샘플레이트: {sr}Hz")
@@ -564,11 +798,17 @@ def analyze(input_path: str, output_path: str = None, use_sevenths: bool = False
     chroma = extract_enhanced_chroma(y, sr)
 
     print("[3/6] 비트/템포 감지 중...")
-    boundaries, tempo_val = compute_beat_frames(y_native, sr_native, chroma.shape[1], out_sr=sr)
+    boundaries, tempo_val = compute_beat_frames(y_native, sr_native, chroma.shape[1], out_sr=sr,
+                                                 chroma=chroma)
+    beat_count = len(boundaries) - 1
+    min_segments = min_duration_beats
+    if 0 < tempo_val < HALF_BEAT_BELOW_BPM:
+        boundaries = halve_segments(boundaries)
+        min_segments = min_duration_beats * 2
     boundary_times = librosa.frames_to_time(boundaries, sr=sr)
     if tempo_val <= 0:
         print(f"       비트 검출 실패 → {FALLBACK_GRID_SEC}초 간격 균등 그리드로 대체")
-    print(f"       추정 BPM: {format_bpm(tempo_val)}, 분석 구간 수: {len(boundaries) - 1}")
+    print(f"       추정 BPM: {format_bpm(tempo_val)}, 분석 구간 수: {beat_count}")
 
     print("[4/6] 비트 단위 크로마 집계 중...")
     seg_chroma = aggregate_chroma(chroma, boundaries)
@@ -576,10 +816,12 @@ def analyze(input_path: str, output_path: str = None, use_sevenths: bool = False
     print("[5/6] 코드 인식(Viterbi) 및 조성 추정 중...")
     names, templates = build_templates(use_sevenths)
     labels = decode_chords(seg_chroma, names, templates)
-    labels = smooth_chords(labels, min_duration_beats=min_duration_beats)
+    labels = smooth_chords(labels, min_duration_beats=min_segments)
 
     chroma_mean = chroma.mean(axis=1)
-    best_key, confidence, _ = estimate_key(chroma_mean)
+    best_key, confidence, key_scores = estimate_key(chroma_mean)
+    relative_key = ambiguous_relative_key(best_key, key_scores)
+    key_label = f"{best_key} 또는 {relative_key}" if relative_key else best_key
 
     print("[6/6] 결과 정리 중...")
     segments = merge_labels_to_segments(labels, boundary_times)
@@ -591,14 +833,14 @@ def analyze(input_path: str, output_path: str = None, use_sevenths: bool = False
     print("=" * 60)
     print(f"파일: {input_path}")
     print(f"길이: {format_time(duration)}   추정 BPM: {format_bpm(tempo_val)}")
-    print(f"추정 조성: {best_key}  (confidence: {confidence:.2f})")
+    print(f"추정 조성: {key_label}  (confidence: {confidence:.2f})")
     print("-" * 60)
 
     lines = [
         "코드 진행 분석 결과 (참고용 근사치)",
         f"파일: {input_path}",
         f"길이: {format_time(duration)}   추정 BPM: {format_bpm(tempo_val)}",
-        f"추정 조성: {best_key}  (confidence: {confidence:.2f})",
+        f"추정 조성: {key_label}  (confidence: {confidence:.2f})",
         "",
         "코드 진행:",
     ]
@@ -610,9 +852,12 @@ def analyze(input_path: str, output_path: str = None, use_sevenths: bool = False
     print(display.strip())
     print("-" * 60)
 
-    key_root, key_quality = best_key.split(" ")
-    roman_seq = [chord_to_roman(c, key_root, key_quality == "Major") for c, _, _ in segments]
-    patterns = detect_common_patterns(roman_seq)
+    patterns = set()
+    for key in filter(None, (best_key, relative_key)):
+        key_root, key_quality = key.split(" ")
+        patterns.update(detect_common_patterns(
+            [chord_to_roman(c, key_root, key_quality == "Major") for c, _, _ in segments]))
+    patterns = sorted(patterns)
 
     pattern_msg = f"감지된 흔한 코드 패턴: {', '.join(patterns) if patterns else '없음'}"
     print(pattern_msg)
@@ -623,13 +868,14 @@ def analyze(input_path: str, output_path: str = None, use_sevenths: bool = False
         write_report(lines, output_path)
         if visualize:
             img_path = os.path.splitext(output_path)[0] + "_timeline.png"
-            save_visualization(segments, duration, input_path, img_path)
+            save_visualization(segments, duration, input_path, img_path, key_label=key_label)
 
     print("\n(주의) 이 결과는 참고용 근사치입니다. 디스토션 기타나 신스 레이어가 많은")
     print("       밴드 음악은 정확도가 떨어질 수 있습니다.")
     return {
         "segments": segments,
         "key": best_key,
+        "key_label": key_label,
         "confidence": confidence,
         "duration": duration,
         "tempo": tempo_val,
@@ -670,7 +916,7 @@ def chord_to_midi_notes(chord_name: str):
     return [root_midi + iv for iv in intervals]
 
 
-def save_midi(segments, midi_path: str, tempo_bpm: float = 0):
+def save_midi(segments, midi_path: str, tempo_bpm: float = 0, key: str = ""):
     """감지된 코드 세그먼트를 MIDI 파일로 저장.
 
     tempo_bpm(곡의 실제 BPM)을 MIDI 템포로 기록하고, 코드 경계를
@@ -678,6 +924,7 @@ def save_midi(segments, midi_path: str, tempo_bpm: float = 0):
     비트 검출값은 완벽한 격자가 아니므로 스냅하지 않으면 코드가 4.3비트
     같은 어중간한 위치에 찍혀 마디가 안 맞아 보인다.
     BPM을 모르면(감지 실패) 60 BPM(1비트=1초)으로 기록하고 스냅하지 않는다.
+    key("C Major")를 주면 조표를 기록한다. 나란한조는 조표가 같아 어느 쪽이든 맞는다.
     """
     from midiutil import MIDIFile
 
@@ -689,6 +936,8 @@ def save_midi(segments, midi_path: str, tempo_bpm: float = 0):
     mf.addTempo(track=0, time=0, tempo=bpm)
     mf.addTimeSignature(track=0, time=0, numerator=4, denominator=2,
                         clocks_per_tick=24)  # 4/4
+    if key:
+        mf.addKeySignature(0, 0, *key_signature(key))
     mf.addProgramChange(0, 0, 0, 0)  # Acoustic Grand Piano
 
     written = 0
@@ -722,7 +971,7 @@ def save_midi(segments, midi_path: str, tempo_bpm: float = 0):
 # 시각화
 # ---------------------------------------------------------------------------
 
-def save_visualization(segments, duration, input_path, img_path):
+def save_visualization(segments, duration, input_path, img_path, key_label=""):
     """코드 타임라인을 PNG 이미지로 저장. 성공 시 True."""
     try:
         import matplotlib
@@ -749,7 +998,7 @@ def save_visualization(segments, duration, input_path, img_path):
 
     ax.set_xlim(0, duration)
     ax.set_yticks([])
-    ax.set_xlabel("시간 (초)")
+    ax.set_xlabel("시간 (초)" + (f"   ·   추정 조성: {key_label}" if key_label else ""))
     ax.set_title(f"코드 타임라인 — {os.path.basename(input_path)}")
 
     plt.tight_layout()
@@ -849,7 +1098,7 @@ def main():
     )
     if args.midi:
         save_midi(result["segments"], os.path.splitext(args.output)[0] + ".mid",
-                  tempo_bpm=result["tempo"])
+                  tempo_bpm=result["tempo"], key=result["key"])
 
 
 if __name__ == "__main__":

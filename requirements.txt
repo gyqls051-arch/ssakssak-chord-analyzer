@@ -1,6 +1,8 @@
 # 상한은 2026-12-16 Python 3.12/3.13 (Windows)에서 함께 해석되는 것을 확인한 범위다.
 # 올릴 때는 test_analyze.py 를 통과시킨 뒤 바꾼다.
 librosa>=0.10.2,<0.12
+# analyze.make_numba_cache_optional 이 numba 안쪽을 쓴다. 올린 뒤 캐시 시험을 꼭 돌린다.
+numba>=0.61,<0.69
 numpy>=1.26,<2.5
 scipy>=1.13,<1.19
 soundfile>=0.12.1,<0.15

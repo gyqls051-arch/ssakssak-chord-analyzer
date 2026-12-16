@@ -74,10 +74,11 @@ python analyze.py --input song.mp3 --output chords.txt --sevenths --visualize
    `librosa.effects.harmonic(margin=8)` 하모닉 분리 →
    `librosa.feature.chroma_cqt` CQT 크로마그램 →
    `librosa.decompose.nn_filter` + median filter로 노이즈/경과음 억제
-3. **비트 검출** — `librosa.beat.beat_track`으로 BPM과 비트 위치를 추출.
+3. **비트 검출** — 소리가 시작되는 간격으로 BPM을 추정한 뒤, 절반·두 배 등의 후보를 코드가 바뀌는
+   간격과 저음(킥) 주기로 비교해 고릅니다. 찾은 비트들로 BPM을 다시 다듬어 MIDI 격자가 밀리지 않게 합니다.
    비트가 4개 미만이거나 비트 간격 중앙값이 1.5초를 넘으면(BPM<40 = 오검출 가능성)
    0.5초 균등 그리드로 자동 대체합니다.
-4. **비트 단위 집계** — 비트 경계 사이의 평균 크로마를 계산합니다.
+4. **비트 단위 집계** — 비트 경계 사이의 평균 크로마를 계산합니다 (110 BPM보다 느리면 반 박 단위).
 5. **코드 인식** — 24개(또는 `--sevenths` 시 60개) 코드 템플릿과의 코사인 유사도를
    softmax 확률로 변환한 뒤, **Viterbi 디코딩**(`librosa.sequence.viterbi_discriminative`,
    자기유지 확률 0.9)으로 시퀀스 전체를 한 번에 최적 추정합니다.
@@ -86,7 +87,8 @@ python analyze.py --input song.mp3 --output chords.txt --sevenths --visualize
    인접 구간에 흡수시킵니다.
 7. **조성 추정** — Krumhansl-Schmuckler 키 프로파일 알고리즘으로 곡 전체 크로마
    분포와 24개 키(장조 12 + 단조 12) 프로파일을 비교해 가장 근접한 키와
-   confidence 점수를 계산합니다.
+   confidence 점수를 계산합니다. 나란한조(예: C Major와 A Minor)와 점수가 비슷하면
+   "C Major 또는 A Minor"처럼 둘 다 표시합니다.
 8. **패턴 감지** — 추정된 키를 기준으로 코드를 로마 숫자 디그리로 변환한 뒤,
    `I-V-vi-IV`, `ii-V-I` 등 흔한 진행 패턴이 있는지 검사합니다.
 
@@ -99,8 +101,8 @@ python test_analyze.py                  # 분석 엔진 (librosa 필요)
 python -m unittest discover -s tests    # 화면 · 업데이트 · 배포 설정 (librosa 불필요)
 ```
 
-`test_analyze.py` 39개 테스트: 템플릿 생성, 코드 이름 파싱(샤프 루트 회귀 포함), 로마 숫자 변환,
-조성 추정, 스무딩, 패턴 감지, 합성 음원 통합 테스트, 에러 처리.
+`test_analyze.py` 테스트: 템플릿 생성, 코드 이름 파싱(샤프 루트 회귀 포함), 로마 숫자 변환,
+조성 추정, 스무딩, 패턴 감지, 60~180 BPM 합성 음원의 빠르기·코드·MIDI 격자, 캐시를 쓸 수 없는 환경, 에러 처리.
 
 ### exe 재빌드
 
@@ -114,8 +116,9 @@ python -m unittest discover -s tests    # 화면 · 업데이트 · 배포 설�
 |---|---|
 | `analyze.py` | 분석 로직 전체 (CLI로도 단독 실행 가능) |
 | `gui.py` | GUI 껍데기 — 분석은 analyze.py 를 그대로 호출 |
-| `test_analyze.py` | 테스트 스위트 (39개) |
+| `test_analyze.py` | 분석 엔진 테스트 스위트 |
 | `tests/test_gui_guards.py` | 단일 실행, 업데이트 안내, 주소 검증, 배포 설정 테스트 |
+| `tests/test_unwritable_storage.py` | 설정 폴더 쓰기 거부, 최근 분석 비우기와 종료, 나란한조 표시 테스트 |
 | `ssak_update.py`, `ssak_installer.py` | 싹싹김치 공용 업데이트 모듈의 사본 (여기서 고치지 않음) |
 | `THIRD_PARTY_LICENSES.md` | 포함된 오픈소스 고지 |
 | `build_exe.bat` | 원클릭 빌드 스크립트 |
@@ -157,3 +160,5 @@ python -m unittest discover -s tests    # 화면 · 업데이트 · 배포 설�
 - 지원하지 않는 확장자 → 오류 메시지 출력 후 종료
 - 오디오 로드 실패(손상된 파일 등) → 오류 메시지 출력 후 종료
 - 비트 검출 실패 시 0.5초 간격 균등 그리드로 자동 대체
+- 설정 폴더에 쓸 수 없으면 한 번 알리고 저장 없이 동작
+- 계산 캐시(numba) 폴더에 쓸 수 없으면 캐시 없이 분석 (앱을 켤 때마다 첫 분석 준비가 길어짐)

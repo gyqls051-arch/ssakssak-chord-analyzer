@@ -98,7 +98,7 @@ def warmup_audio_pipeline():
             if start + n <= len(y):
                 y[start:start + n] += 0.4 * np.hanning(n) * rng.standard_normal(n).astype(np.float32)
         chroma = analyze.extract_enhanced_chroma(y, sr)
-        boundaries, _tempo = analyze.compute_beat_frames(y, sr, chroma.shape[1])
+        boundaries, _tempo = analyze.compute_beat_frames(y, sr, chroma.shape[1], chroma=chroma)
         seg = analyze.aggregate_chroma(chroma, boundaries)
         names, templates = analyze.build_templates(True)
         analyze.decode_chords(seg, names, templates)
@@ -259,6 +259,35 @@ def _check_plain_path(path: pathlib.Path) -> None:
             raise OSError(f"Refusing to access symlink or reparse point: {component}")
 
 
+def _create_temp_file(folder: pathlib.Path, prefix: str) -> tuple[int, str]:
+    """folder 에 새 임시 파일을 만든다. 만들 수 없는 폴더면 바로 OSError.
+
+    tempfile.mkstemp 는 Windows 에서 쓰기 거부를 이름 충돌로 보고 거의 끝없이 다시 시도해 앱이 멈춘다.
+    """
+    for _ in range(10):
+        name = os.path.join(folder, f"{prefix}{secrets.token_hex(8)}.tmp")
+        try:
+            return os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600), name
+        except FileExistsError:
+            continue
+    raise FileExistsError(f"임시 파일 이름을 정하지 못했습니다: {folder}")
+
+
+def _check_can_save(folder: pathlib.Path) -> None:
+    """folder 에 파일을 만들 수 없으면 OSError. 만든 시험 파일은 바로 지운다."""
+    _check_plain_path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    fd, name = _create_temp_file(folder, ".probe.")
+    os.close(fd)
+    os.unlink(name)
+
+
+def _save_update_prefs(save, path: pathlib.Path, *args, **kwargs):
+    """ssak_update 의 저장 함수를 부른다. 그 안의 mkstemp 가 멈추지 않게 저장할 수 있는지 먼저 본다."""
+    _check_can_save(pathlib.Path(path).parent)
+    return save(path, *args, **kwargs)
+
+
 def _atomic_write_json(path: pathlib.Path, data: object) -> None:
     # ASCII로 적어야 짝 없는 서러게이트가 든 Windows 파일 이름도 저장하고 다시 읽을 수 있다
     _atomic_write_text(path, json.dumps(data, indent=2) + "\n")
@@ -269,11 +298,7 @@ def _atomic_write_text(path: pathlib.Path, payload: str) -> None:
     _check_plain_path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
     _check_plain_path(target)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{target.name}.",
-        suffix=".tmp",
-        dir=str(target.parent),
-    )
+    fd, tmp_name = _create_temp_file(target.parent, f".{target.name}.")
     f = None
     try:
         f = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
@@ -318,6 +343,11 @@ def _read_plain_json(path: pathlib.Path, max_bytes: int):
 def _format_time(seconds: float) -> str:
     sec = max(0.0, float(seconds))
     return f"{int(sec // 60)}:{int(sec % 60):02d}"
+
+
+def _key_text(result: dict) -> str:
+    """화면에 보여 줄 조성. 나란한조와 구분이 안 되면 둘 다 적혀 있다."""
+    return result.get("key_label") or result.get("key") or ""
 
 
 def _format_bpm(tempo_val: float) -> str:
@@ -430,19 +460,22 @@ def _sanitize_recent_entry(raw) -> dict | None:
     confidence = _finite_float(raw.get("confidence"), 0.0, min_value=0.0, max_value=1.0)
     key = raw.get("key") if isinstance(raw.get("key"), str) else ""
     key = key.strip()[:64]
+    key_label = raw.get("key_label") if isinstance(raw.get("key_label"), str) else ""
+    key_label = key_label.strip()[:64] or key
     use_sevenths = raw.get("use_sevenths") if isinstance(raw.get("use_sevenths"), bool) else True
     analyzed_at = _finite_float(raw.get("analyzed_at"), 0.0, min_value=0.0)
     raw_lines = raw.get("report_lines")
     if isinstance(raw_lines, list) and raw_lines and all(isinstance(x, str) for x in raw_lines) and len(raw_lines) <= 25000:
         report_lines = [x[:500] for x in raw_lines]
     else:
-        report_lines = _build_default_report_lines(path, key, confidence, tempo, duration, segments)
+        report_lines = _build_default_report_lines(path, key_label, confidence, tempo, duration, segments)
     return {
         "path": path,
         "signature": _clean_signature(raw.get("signature")),
         "analyzed_at": analyzed_at,
         "use_sevenths": use_sevenths,
         "key": key,
+        "key_label": key_label,
         "confidence": confidence,
         "tempo": tempo,
         "duration": duration,
@@ -458,6 +491,7 @@ def _serialize_recent_entry(entry: dict) -> dict:
         "analyzed_at": entry.get("analyzed_at", 0.0),
         "use_sevenths": bool(entry.get("use_sevenths", True)),
         "key": entry.get("key", ""),
+        "key_label": _key_text(entry),
         "confidence": float(entry.get("confidence", 0.0)),
         "tempo": float(entry.get("tempo", 0.0)),
         "duration": float(entry.get("duration", 0.0)),
@@ -569,13 +603,14 @@ class _RecentSaveWorker:
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
 
-    def submit(self, generation: int, entries) -> dict:
+    def submit(self, generation: int, entries, **info) -> dict:
         token = {
             "done": threading.Event(),
             "entries": list(entries),
             "kept": None,
             "error": None,
             "ui_applied": False,
+            **info,
         }
         self._queue.put((generation, token))
         return token
@@ -588,7 +623,7 @@ class _RecentSaveWorker:
             generation, token = item
             try:
                 token["kept"] = save_recent_analyses(self.path, token["entries"])
-            except OSError as exc:
+            except Exception as exc:  # 어떤 이유든 결과를 알려야 화면과 종료가 기다리지 않는다
                 token["error"] = exc
             token["done"].set()
             try:
@@ -596,7 +631,8 @@ class _RecentSaveWorker:
             except Exception:
                 pass
 
-    def close(self, timeout: float = 1.5):
+    def close(self, timeout: float = 5.0):
+        """남은 저장을 마치고 끝낸다."""
         self._queue.put(None)
         self._thread.join(timeout)
 
@@ -613,6 +649,7 @@ def build_recent_entry(path: str, result: dict, use_sevenths: bool,
         "analyzed_at": time.time(),
         "use_sevenths": bool(use_sevenths),
         "key": result.get("key", ""),
+        "key_label": _key_text(result),
         "confidence": result.get("confidence", 0.0),
         "tempo": result.get("tempo", 0.0),
         "duration": result.get("duration", 0.0),
@@ -627,7 +664,7 @@ def format_result_text(entry: dict, note: str = "") -> str:
     segments = entry.get("segments") or []
     duration = float(entry.get("duration", 0.0))
     tempo = float(entry.get("tempo", 0.0))
-    key = entry.get("key") or "알 수 없음"
+    key = _key_text(entry) or "알 수 없음"
     confidence = float(entry.get("confidence", 0.0))
     path = entry.get("path") or ""
     lines = []
@@ -1056,6 +1093,9 @@ def run_analysis(path: str, q: queue.Queue, result: dict, use_sevenths: bool,
 
 def explain_failure(raw: str) -> tuple[str, str]:
     """기술 원문을 (예상 원인, 다음에 할 일)로 바꾼다."""
+    if "no locator available" in raw or "No space left" in raw or "Errno 28" in raw:
+        return ("음원 파일이 아니라 이 PC의 임시 저장 폴더를 쓸 수 없어 분석을 시작하지 못했습니다.",
+                "C 드라이브의 남은 공간과 임시 폴더(TEMP)의 쓰기 권한을 확인한 뒤 앱을 다시 실행해 주세요.")
     if "찾을 수 없습니다" in raw:
         return ("파일이 옮겨졌거나 이름이 바뀌었거나, USB·네트워크 드라이브 연결이 끊겼을 수 있습니다.",
                 "파일 위치를 확인한 뒤 다시 선택해 주세요.")
@@ -1136,6 +1176,8 @@ class App:
     _analyzing_signature = None
     _pending_update = None
     _killswitch = None       # 이번 실행에서 받은 사용 중지 안내
+    _last_recent_save = None  # 마지막으로 맡긴 최근 분석 저장 (종료할 때 끝났는지 본다)
+    _quit_deadline = None    # 저장이 끝나길 기다리는 종료의 기한
 
     def __init__(self, root: tk.Tk, config_dir: str | os.PathLike[str] | None = None,
                  *, start_ipc: bool = True, enable_drop: bool = True,
@@ -1322,6 +1364,11 @@ class App:
             self._drop_target = _Win32DropTarget(root, self.handle_dropped_files)
             self._drop_target.install()
 
+        try:
+            _check_can_save(self._config_dir)
+        except OSError:
+            self.q.put(self._warn_settings_not_saved)
+
         if start_ipc:
             self._ipc_server = _InstanceServer(self._ipc_path, self._on_ipc_message)
             self._ipc_server.start()
@@ -1330,6 +1377,12 @@ class App:
 
         if enable_warmup:
             start_pipeline_warmup()
+
+    def _warn_settings_not_saved(self):
+        self.dialog("설정 저장 안 됨", "설정과 최근 분석을 저장할 수 없습니다",
+                    "분석과 내보내기는 그대로 할 수 있지만, 앱을 닫으면 설정과 최근 분석 목록이 남지 않습니다.\n\n"
+                    f"아래 폴더에 파일을 만들 수 있는지(쓰기 권한, 남은 공간) 확인해 주세요.\n{self._config_dir}",
+                    [("확인", None)])
 
     def _on_adbar_configure(self, event):
         width = getattr(event, "width", 0)
@@ -1449,7 +1502,8 @@ class App:
     def on_toggle_auto_update(self):
         enabled = bool(self.auto_update_var.get())
         try:
-            self._update_prefs = ssak_update.set_auto_check_enabled(self._update_prefs_path, enabled)
+            self._update_prefs = _save_update_prefs(
+                ssak_update.set_auto_check_enabled, self._update_prefs_path, enabled)
         except OSError:
             self.auto_update_var.set(self._update_prefs.auto_check_enabled)
             self.status_var.set("자동 업데이트 확인 설정을 저장하지 못해 바꾸지 않았습니다 — 잠시 후 다시 시도해 주세요")
@@ -1461,7 +1515,7 @@ class App:
 
     def clear_update_suppression(self):
         try:
-            self._update_prefs = ssak_update.clear_alert_suppression(self._update_prefs_path)
+            self._update_prefs = _save_update_prefs(ssak_update.clear_alert_suppression, self._update_prefs_path)
         except OSError:
             self.status_var.set("알림 숨김을 해제하지 못했습니다 — 잠시 후 다시 시도해 주세요")
             return
@@ -1472,7 +1526,7 @@ class App:
 
     def _recent_label(self, entry: dict) -> str:
         name = shorten_middle(os.path.basename(entry.get("path", "")), 36)
-        key = entry.get("key") or "조성 없음"
+        key = _key_text(entry) or "조성 없음"
         bpm = _format_bpm(entry.get("tempo", 0.0))
         dur = _format_time(entry.get("duration", 0.0))
         return f"{name} — {key} · {bpm} BPM · {dur}"
@@ -1521,6 +1575,7 @@ class App:
         self.result = {
             "segments": list(entry["segments"]),
             "key": entry.get("key", ""),
+            "key_label": _key_text(entry),
             "confidence": entry.get("confidence", 0.0),
             "duration": entry.get("duration", 0.0),
             "tempo": entry.get("tempo", 0.0),
@@ -1565,9 +1620,10 @@ class App:
             )
         return self._recent_save_worker
 
-    def _apply_recent_save_result(self, generation: int, token: dict) -> str:
+    def _apply_recent_save_result(self, generation: int, token: dict) -> str | None:
+        """저장 결과를 화면에 반영하고 알릴 문구를 돌려준다. 이미 반영했거나 지난 저장이면 None."""
         if token["ui_applied"] or generation != self._recent_save_generation:
-            return ""
+            return None
         token["ui_applied"] = True
         entries = token["entries"]
         if token["error"] is not None:
@@ -1595,6 +1651,8 @@ class App:
         if self._closed:
             return
         note = self._apply_recent_save_result(generation, token)
+        if note is None:
+            return
         if note:
             self.status_var.set(note)
         elif token.get("success_status"):
@@ -1605,16 +1663,16 @@ class App:
         self._recent_save_generation += 1
         generation = self._recent_save_generation
         worker = self._get_recent_save_worker()
-        token = worker.submit(generation, entries)
-        token["new_path"] = new_path
-        token["restore_on_error"] = restore_on_error
-        token["success_status"] = success_status
-        token["error_status"] = error_status
-        token["fallback_entries"] = list(self._recent)
+        token = worker.submit(
+            generation, entries, new_path=new_path, restore_on_error=restore_on_error,
+            success_status=success_status, error_status=error_status,
+            fallback_entries=list(self._recent),
+        )
+        self._last_recent_save = token
         self._recent = list(entries)
         self._refresh_recent_combo()
         completed = token["done"].wait(wait_seconds)
-        note = self._apply_recent_save_result(generation, token) if completed else ""
+        note = (self._apply_recent_save_result(generation, token) if completed else "") or ""
         return token, completed, note
 
     def clear_recent_analyses(self):
@@ -1658,7 +1716,7 @@ class App:
             return
         src = getattr(self, "result_input", None) or self.last_input or ""
         name = shorten_middle(os.path.basename(src), 40) if src else "알 수 없는 곡"
-        key = self.result.get("key") or ""
+        key = _key_text(self.result)
         tempo = self.result.get("tempo", 0.0)
         meta = []
         if key:
@@ -1874,9 +1932,49 @@ class App:
         elif self.running:
             self.dialog("분석 중", "분석을 중단하고 종료할까요?",
                         "지금 종료하면 진행 중인 분석 결과는 남지 않습니다.",
-                        [("계속 분석하기", None), ("중단하고 종료하기", self.quit)])
+                        [("계속 분석하기", None), ("중단하고 종료하기", self._quit_after_saving)])
+        else:
+            self._quit_after_saving()
+
+    QUIT_WAIT_SECONDS = 10.0
+
+    def _quit_after_saving(self):
+        """최근 분석 저장·비우기가 끝난 것을 확인하고 종료한다. 비우지 못했으면 닫기 전에 알린다."""
+        if self._closed or self._quit_deadline is not None:
+            return
+        self._quit_deadline = time.monotonic() + self.QUIT_WAIT_SECONDS
+        token = self._last_recent_save
+        # 이미 알린 실패는 다시 묻지 않는다
+        self._quit_unreported = token is not None and not token["ui_applied"]
+        self._check_saved_then_quit()
+
+    def _check_saved_then_quit(self):
+        if self._closed:
+            return
+        token = self._last_recent_save
+        clearing = token is not None and token["restore_on_error"]
+        if token is not None and not token["done"].is_set():
+            if time.monotonic() < self._quit_deadline:
+                self.status_var.set("최근 분석 목록을 비우는 중입니다. 끝나면 닫힙니다…" if clearing
+                                    else "최근 분석 목록을 저장하는 중입니다. 끝나면 닫힙니다…")
+                self.root.after(50, self._check_saved_then_quit)
+                return
+            problem = "최근 분석 목록 저장이 아직 끝나지 않았습니다"
+        elif clearing and token["error"] is not None and self._quit_unreported:
+            self._complete_recent_save(self._recent_save_generation, token)
+            problem = "최근 분석 목록을 비우지 못했습니다"
         else:
             self.quit()
+            return
+        self._quit_deadline = None
+        self.dialog("종료 확인", problem,
+                    "지금 종료하면 비우려던 기록이 이 PC에 남아 있을 수 있습니다." if clearing
+                    else "지금 종료하면 이번 분석 결과가 최근 분석 목록에 남지 않을 수 있습니다.",
+                    [("돌아가기", None), ("그대로 종료하기", self._quit_now)])
+
+    def _quit_now(self):
+        self._recent_save_worker = None  # 이미 충분히 기다렸다
+        self.quit()
 
     def _cleanup_resources(self):
         poll_id = getattr(self, "_poll_after_id", None)
@@ -2139,8 +2237,10 @@ class App:
         if segments:
             snapshot_segments = list(segments)
             duration, source = self.result["duration"], self._result_source()
+            key_label = _key_text(self.result)
             self._export("이미지", ".png", [("PNG 이미지", "*.png")],
-                         lambda path: analyze.save_visualization(snapshot_segments, duration, source, path),
+                         lambda path: analyze.save_visualization(snapshot_segments, duration, source, path,
+                                                                 key_label=key_label),
                          source_path=source)
 
     def export_midi(self):
@@ -2153,9 +2253,9 @@ class App:
                         [("닫기", None)])
             return
         snapshot_segments = list(segments)
-        tempo = self.result.get("tempo", 0)
+        tempo, key = self.result.get("tempo", 0), self.result.get("key", "")
         self._export("MIDI", ".mid", [("MIDI 파일", "*.mid")],
-                     lambda path: analyze.save_midi(snapshot_segments, path, tempo_bpm=tempo),
+                     lambda path: analyze.save_midi(snapshot_segments, path, tempo_bpm=tempo, key=key),
                      source_path=self._result_source())
 
     def _export(self, label, ext, filetypes, save, source_path=None, initial_path=None, snapshot=None):
@@ -2303,7 +2403,8 @@ class App:
 
     def _snooze_updates(self):
         try:
-            self._update_prefs = ssak_update.snooze_update_alerts(self._update_prefs_path, days=ssak_update.SNOOZE_DAYS)
+            self._update_prefs = _save_update_prefs(
+                ssak_update.snooze_update_alerts, self._update_prefs_path, days=ssak_update.SNOOZE_DAYS)
             message = "7일 동안 업데이트 알림을 표시하지 않습니다"
         except OSError:
             self._update_prefs = dataclasses.replace(
@@ -2314,7 +2415,7 @@ class App:
 
     def _skip_update_version(self, version: str):
         try:
-            self._update_prefs = ssak_update.skip_update_version(self._update_prefs_path, version)
+            self._update_prefs = _save_update_prefs(ssak_update.skip_update_version, self._update_prefs_path, version)
             message = f"v{version} 버전 업데이트 알림을 건너뜁니다"
         except OSError:
             self._update_prefs = dataclasses.replace(self._get_update_prefs(), skipped_version=version)
