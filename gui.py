@@ -33,6 +33,7 @@ from tkinter import filedialog, ttk
 from PIL import Image, ImageDraw
 
 import analyze
+import report_link
 import ssak_update
 import ui_kit
 from ssak_installer import Client as UpdateClient, Config as UpdateConfig
@@ -126,10 +127,11 @@ def is_allowed_release_url(url) -> bool:
 
 
 def is_allowed_url(url) -> bool:
-    """앱이 여는 주소는 OFFCUT 공식 사이트(고정 경로/utm)와 이 앱의 공식 릴리스 페이지뿐이다."""
+    """앱이 여는 주소는 OFFCUT 공식 사이트, 이 앱의 공식 릴리스 페이지, 문제 보내기 페이지뿐이다."""
     if _has_unsafe_url_chars(url):
         return False
-    return url in ALLOWED_OFFCUT_URLS or is_allowed_release_url(url)
+    return (url in ALLOWED_OFFCUT_URLS or is_allowed_release_url(url)
+            or url.startswith(report_link.BASE + "#"))
 
 
 def open_url(url) -> bool:
@@ -1445,6 +1447,8 @@ class App:
         ttk.Label(top, text="설정", style="H1.TLabel").pack(side="left")
         self.settings_close_btn = self._button(top, "돌아가기", self.close_settings, "Line.TButton", "back")
         self.settings_close_btn.pack(side="right")
+        self.report_btn = self._button(top, "문제 보내기", self.send_report, "Bare.TButton")
+        self.report_btn.pack(side="right", padx=(0, px(4)))
 
         ttk.Label(self.settings_page, text="업데이트", style="H2.TLabel").pack(anchor="w", pady=(0, px(8)))
         self.auto_update_var = tk.BooleanVar(value=bool(self._update_prefs.auto_check_enabled))
@@ -2172,6 +2176,19 @@ class App:
         if not open_url(url):
             self.status_var.set("브라우저를 열지 못했습니다. 기본 브라우저 설정을 확인해 주세요.")
 
+    def send_report(self, kind: str = "other", error: str = ""):
+        """문제 보내기 페이지를 브라우저로 연다. 보내는 것은 사용자가 페이지에서 한다."""
+        url = report_link.build_url(APP_VERSION, report_link.windows_version(), kind, error)
+        if open_url(url):
+            return
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(report_link.clipboard_text(url))
+        except tk.TclError:
+            self.status_var.set("브라우저를 열지 못했습니다. www.ssakkimchi.com/report.html 에서 직접 적어 주세요.")
+            return
+        self.status_var.set("브라우저를 열지 못했습니다. 내용을 복사했으니 브라우저를 열고 붙여 넣어 주세요.")
+
     def on_close(self):
         if self._update_installing:
             self.status_var.set("업데이트를 적용하는 중입니다. 잠시만 기다려 주세요…")
@@ -2443,9 +2460,12 @@ class App:
                 raw = active.get("error") or "코드 구간을 찾지 못했습니다."
                 cause, action = explain_failure(raw)
                 failed_name = shorten_middle(os.path.basename(analyzed_path or ""), 40) or "선택한 파일"
+                kind = "file-access" if "찾을 수 없습니다" in raw or "오디오 로드 실패" in raw else "other"
+                summary = report_link.failure_summary(raw, cause)
                 self.dialog("분석 실패", f"'{failed_name}' 파일을 분석하지 못했습니다",
                             f"예상 원인: {cause}\n\n해결 방법: {action}",
-                            [("다시 시도", self.on_analyze), ("다른 파일 선택", self.pick_file), ("닫기", None)],
+                            [("다시 시도", self.on_analyze), ("다른 파일 선택", self.pick_file),
+                             ("문제 보내기", lambda k=kind, s=summary: self.send_report(k, s)), ("닫기", None)],
                             detail=raw)
         self.refresh_buttons()
         self._show_pending_update()
