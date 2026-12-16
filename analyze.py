@@ -141,10 +141,117 @@ FALLBACK_GRID_SEC = 0.5    # 비트 검출 실패 시 균등 그리드 간격
 MAX_BEAT_INTERVAL = 1.5    # 비트 간격이 이보다 크면(BPM<40) 신뢰 불가로 판단
 
 
+def _localmax_mask(x: np.ndarray) -> np.ndarray:
+    if len(x) < 2:
+        return np.zeros(len(x), dtype=bool)
+    mask = np.zeros(len(x), dtype=bool)
+    if len(x) > 2:
+        mask[1:-1] = (x[1:-1] > x[:-2]) & (x[1:-1] >= x[2:])
+    mask[-1] = x[-1] > x[-2]
+    return mask
+
+
+def _track_beats_dp(onset_envelope: np.ndarray, bpm: float, frame_rate: float,
+                    tightness: float = 100.0, trim: bool = True) -> np.ndarray:
+    onset_envelope = np.asarray(onset_envelope, dtype=np.float64)
+    if len(onset_envelope) == 0 or not onset_envelope.any() or bpm <= 0:
+        return np.array([], dtype=int)
+
+    frames_per_beat = max(1, int(round(frame_rate * 60.0 / bpm)))
+    norm = onset_envelope / (onset_envelope.std(ddof=1) + np.finfo(onset_envelope.dtype).tiny)
+    offsets = np.arange(-frames_per_beat, frames_per_beat + 1)
+    window = np.exp(-0.5 * (offsets * 32.0 / frames_per_beat) ** 2)
+    localscore = np.convolve(norm, window, mode="same")
+
+    if len(localscore) == 0 or localscore.max() <= 0:
+        return np.array([], dtype=int)
+
+    score_thresh = 0.01 * localscore.max()
+    backlink = np.full(len(localscore), -1, dtype=np.int64)
+    cumscore = np.zeros(len(localscore), dtype=np.float64)
+    first_beat = True
+    log_fpb = np.log(frames_per_beat)
+
+    for i, score_i in enumerate(localscore):
+        best_score = -np.inf
+        beat_location = -1
+        start = i - int(round(frames_per_beat / 2.0))
+        stop = i - 2 * frames_per_beat
+        for loc in range(start, stop - 1, -1):
+            if loc < 0:
+                break
+            score = cumscore[loc] - tightness * (np.log(i - loc) - log_fpb) ** 2
+            if score > best_score:
+                best_score = score
+                beat_location = loc
+
+        if beat_location >= 0:
+            cumscore[i] = score_i + best_score
+        else:
+            cumscore[i] = score_i
+
+        if first_beat and score_i < score_thresh:
+            backlink[i] = -1
+        else:
+            backlink[i] = beat_location
+            first_beat = False
+
+    localmax = _localmax_mask(cumscore)
+    localmax_scores = cumscore[localmax]
+    threshold = 0.5 * np.median(localmax_scores) if len(localmax_scores) else -np.inf
+    tail = len(cumscore) - 1
+    for n in range(len(cumscore) - 1, -1, -1):
+        if localmax[n] and cumscore[n] >= threshold:
+            tail = n
+            break
+
+    beats = np.zeros(len(localscore), dtype=bool)
+    n = tail
+    while n >= 0:
+        beats[n] = True
+        n = backlink[n]
+
+    beat_scores = localscore[beats]
+    if len(beat_scores):
+        width = np.hanning(5)
+        smooth = np.convolve(beat_scores, width)[
+            len(width) // 2:len(localscore) + len(width) // 2
+        ]
+        if trim and len(smooth):
+            beat_threshold = 0.5 * float(np.sqrt(np.mean(smooth ** 2)))
+        else:
+            beat_threshold = 0.0
+    else:
+        beat_threshold = 0.0
+
+    n = 0
+    while n < len(localscore) and localscore[n] <= beat_threshold:
+        beats[n] = False
+        n += 1
+    n = len(localscore) - 1
+    while n >= 0 and localscore[n] <= beat_threshold:
+        beats[n] = False
+        n -= 1
+
+    return np.flatnonzero(beats)
+
+
 def compute_beat_frames(y: np.ndarray, sr: int, n_frames: int, hop_length: int = 512):
     """비트 경계 프레임 인덱스와 BPM을 반환. 검출 실패 시 균등 그리드로 대체."""
-    tempo, beat_frames = librosa.beat.beat_track(y=y, sr=sr, hop_length=hop_length)
-    tempo_val = float(np.atleast_1d(tempo)[0])
+    onset_envelope = librosa.onset.onset_strength(
+        y=y, sr=sr, hop_length=hop_length, aggregate=np.median
+    )
+    if onset_envelope.any():
+        tempo = librosa.feature.tempo(
+            onset_envelope=onset_envelope, sr=sr, hop_length=hop_length
+        )
+        tempo_val = float(np.atleast_1d(tempo)[0])
+        beat_frames = _track_beats_dp(
+            onset_envelope, tempo_val, float(sr) / hop_length
+        )
+    else:
+        tempo_val = 0.0
+        beat_frames = np.array([], dtype=int)
     beat_times = librosa.frames_to_time(beat_frames, sr=sr, hop_length=hop_length)
 
     unreliable = (

@@ -16,6 +16,7 @@ import struct
 import math
 
 import numpy as np
+import librosa
 
 import analyze
 
@@ -158,6 +159,46 @@ def make_test_wav(path, progression=("C", "Am", "F", "G"), bar_sec=2.0, sr=22050
         w.setsampwidth(2)
         w.setframerate(sr)
         w.writeframes(struct.pack("<%dh" % len(frames), *frames))
+
+
+def test_beat_tracking():
+    print("\n[6.5] 비트 추적")
+    sr = 22050
+    duration = 8.0
+    y = np.zeros(int(sr * duration), dtype=np.float32)
+    rng = np.random.default_rng(7)
+    t = np.arange(len(y)) / sr
+    y += 0.03 * np.sin(2 * np.pi * 261.63 * t).astype(np.float32)
+    for beat in range(int(duration * 2) + 1):
+        start = int(beat * 0.5 * sr)
+        length = int(0.025 * sr)
+        if start + length <= len(y):
+            y[start:start + length] += (
+                0.8 * np.hanning(length) * rng.standard_normal(length).astype(np.float32)
+            )
+    boundaries, tempo = analyze.compute_beat_frames(y, sr, 1 + len(y) // 512)
+    beat_times = librosa.frames_to_time(boundaries, sr=sr)
+    intervals = np.diff(beat_times)
+    check("클릭 트랙 BPM 110~130", 110 <= tempo <= 130, f"got {tempo}")
+    check("비트 간격 중앙값 0.5초 부근", len(intervals) and abs(float(np.median(intervals)) - 0.5) < 0.04,
+          f"got {np.median(intervals) if len(intervals) else 'none'}")
+    check("비트 경계 충분히 검출", len(boundaries) >= 12, f"got {len(boundaries)}")
+
+    original_beat_track = librosa.beat.beat_track
+    def forbidden_beat_track(*args, **kwargs):
+        raise AssertionError("numba beat_track should not be called")
+    librosa.beat.beat_track = forbidden_beat_track
+    try:
+        boundaries2, tempo2 = analyze.compute_beat_frames(y, sr, 1 + len(y) // 512)
+    finally:
+        librosa.beat.beat_track = original_beat_track
+    check("numba beat_track 없이 비트 추적", tempo2 > 0 and len(boundaries2) >= 12,
+          f"tempo={tempo2}, len={len(boundaries2)}")
+
+    silent = np.zeros(sr * 2, dtype=np.float32)
+    boundaries, tempo = analyze.compute_beat_frames(silent, sr, 1 + len(silent) // 512)
+    check("무음은 균등 그리드 fallback", tempo == 0.0 and len(boundaries) >= 4,
+          f"tempo={tempo}, len={len(boundaries)}")
 
 
 def test_end_to_end():
@@ -307,6 +348,7 @@ def main():
     test_key_estimation()
     test_smoothing()
     test_pattern_detection()
+    test_beat_tracking()
     test_end_to_end()
     test_midi_export()
     test_error_handling()
