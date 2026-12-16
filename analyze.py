@@ -30,7 +30,7 @@ for _stream in (sys.stdout, sys.stderr):
     if hasattr(_stream, "reconfigure"):
         _stream.reconfigure(encoding="utf-8")
 
-SUPPORTED_EXTS = (".mp3", ".wav", ".flac", ".m4a", ".ogg")
+SUPPORTED_EXTS = (".mp3", ".wav", ".flac", ".ogg")
 
 # ---------------------------------------------------------------------------
 # 코드 템플릿
@@ -329,7 +329,8 @@ def analyze(input_path: str, output_path: str = None, use_sevenths: bool = False
 
     ext = os.path.splitext(input_path)[1].lower()
     if ext not in SUPPORTED_EXTS:
-        print(f"[오류] 지원하지 않는 포맷입니다: {ext} ({'/'.join(e[1:] for e in SUPPORTED_EXTS)} 지원)",
+        extra = " (m4a는 배포 파일에 디코더가 포함되어 있지 않아 mp3/wav/flac/ogg로 변환해 주세요)" if ext == ".m4a" else ""
+        print(f"[오류] 지원하지 않는 포맷입니다: {ext} ({'/'.join(e[1:] for e in SUPPORTED_EXTS)} 지원){extra}",
               file=sys.stderr)
         sys.exit(1)
 
@@ -619,7 +620,7 @@ def main():
     parser = argparse.ArgumentParser(
         description="오디오 파일의 코드 진행과 조성을 분석합니다 (참고용 근사치).",
     )
-    parser.add_argument("--input", required=True, help="입력 오디오 파일 경로 (mp3/wav/flac/m4a/ogg)")
+    parser.add_argument("--input", required=True, help="입력 오디오 파일 경로 (mp3/wav/flac/ogg)")
     parser.add_argument("--output", default="chords.txt", help="결과를 저장할 텍스트 파일 경로 (기본: chords.txt)")
     parser.add_argument("--sevenths", action="store_true", help="7th 코드까지 확장해서 인식 (기본은 트라이어드만)")
     parser.add_argument("--min-duration", type=int, default=2, help="스무딩 최소 지속 비트 수 (기본: 2)")

@@ -8,14 +8,22 @@
 
 import collections
 import contextlib
+import importlib
 import io
+import json
+import math
 import os
+import pathlib
 import queue
 import re
+import secrets
+import socket
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import traceback
 import webbrowser
 
@@ -34,16 +42,24 @@ VERSION_INFO_URL = (
 )
 
 AUDIO_FILETYPES = [
-    ("오디오 파일", "*.mp3 *.wav *.flac *.m4a *.ogg"),
+    ("오디오 파일", "*.mp3 *.wav *.flac *.ogg"),
     ("모든 파일", "*.*"),
 ]
+SUPPORTED_AUDIO_EXTS = (".mp3", ".wav", ".flac", ".ogg")
 
-OFFCUT_URL = "https://www.offcut.dev/?utm_source=ssakssak_chord&utm_medium=app_banner"
+STATE_SCHEMA_VERSION = 1
+MAX_RECENT_ANALYSES = 10
+_MAX_STATE_BYTES = 2 * 1024 * 1024
+_MAX_IPC_BYTES = 4096
+_GEOMETRY_RE = re.compile(r"^(\d+)x(\d+)(?:([+-]-?\d+)([+-]-?\d+))?$")
+
+OFFCUT_URL = "https://www.offcut.dev/"
 ALLOWED_OFFCUT_URLS = frozenset({
-    OFFCUT_URL,
-    "https://www.offcut.dev",
     "https://www.offcut.dev/",
+    "https://www.offcut.dev",
 })
+OFFCUT_BANNER_BG = "#001eff"
+OFFCUT_ALT_TEXT = "AD · OFFCUT — 프리미어 프로 AI 컷편집·자막 플러그인 (offcut.dev)"
 RELEASES_URL = ssak_update.manual_release_url("ssakssak-chord-analyzer")
 _RELEASE_URL_RE = re.compile(
     r"^https://github\.com/gyqls051-arch/ssakssak-chord-analyzer/releases"
@@ -151,6 +167,605 @@ class SingleInstance:
             ctypes.WinDLL("kernel32").CloseHandle(ctypes.c_void_p(handle))
         else:
             handle.close()
+
+
+# --- 설정·최근 분석 안전 저장 (원자적 교체 + 손상 복구) ---
+
+def default_config_dir() -> pathlib.Path:
+    """앱 설정·최근 분석 저장 폴더. 테스트용 SSAK_CHORD_CONFIG_DIR 환경변수를 우선한다."""
+    override = os.environ.get("SSAK_CHORD_CONFIG_DIR", "").strip()
+    if override:
+        return pathlib.Path(override)
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA", "").strip()
+        root = pathlib.Path(base) if base else (pathlib.Path.home() / "AppData" / "Local")
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME", "").strip()
+        root = pathlib.Path(base) if base else (pathlib.Path.home() / ".config")
+    return root / "SsakSsakChordAnalyzer"
+
+
+def _is_link_or_reparse(path: pathlib.Path) -> bool:
+    try:
+        if os.path.islink(path):
+            return True
+    except OSError:
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    if isjunction is not None:
+        try:
+            if isjunction(path):
+                return True
+        except OSError:
+            return True
+    try:
+        st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(getattr(st, "st_file_attributes", 0) & reparse_flag)
+
+
+def _check_plain_path(path: pathlib.Path) -> None:
+    candidate = path.absolute()
+    for component in (candidate, *candidate.parents):
+        if _is_link_or_reparse(component):
+            raise OSError(f"Refusing to access symlink or reparse point: {component}")
+
+
+def _atomic_write_json(path: pathlib.Path, data: object) -> None:
+    target = pathlib.Path(path)
+    _check_plain_path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _check_plain_path(target)
+    payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=str(target.parent),
+    )
+    f = None
+    try:
+        f = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
+        with f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        _check_plain_path(target)
+        os.replace(tmp_name, target)
+    except BaseException:
+        if f is None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _read_plain_json(path: pathlib.Path, max_bytes: int):
+    target = pathlib.Path(path)
+    _check_plain_path(target)
+    st = os.lstat(target)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+        raise ValueError("Invalid state file")
+    with target.open("rb") as f:
+        fst = os.fstat(f.fileno())
+        if not stat.S_ISREG(fst.st_mode) or fst.st_size > max_bytes:
+            raise ValueError("Invalid state file")
+        raw = f.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError("State file oversized")
+    return json.loads(raw.decode("utf-8-sig"))
+
+
+def _format_time(seconds: float) -> str:
+    sec = max(0.0, float(seconds))
+    return f"{int(sec // 60)}:{int(sec % 60):02d}"
+
+
+def _format_bpm(tempo_val: float) -> str:
+    return "감지 실패" if tempo_val <= 0 else f"{float(tempo_val):.1f}"
+
+
+def _finite_float(value, default: float = 0.0, *, min_value: float | None = None,
+                  max_value: float | None = None) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    try:
+        num = float(value)
+    except (OverflowError, ValueError, TypeError):
+        return default
+    if not math.isfinite(num):
+        return default
+    if min_value is not None and num < min_value:
+        return default
+    if max_value is not None and num > max_value:
+        return default
+    return num
+
+
+def _clean_path_str(value) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if not text or len(text) > 2048 or "\x00" in text:
+        return ""
+    return text
+
+
+def _sanitize_geometry(raw) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    w = raw.get("width")
+    h = raw.get("height")
+    if isinstance(w, bool) or isinstance(h, bool) or not isinstance(w, int) or not isinstance(h, int):
+        return None
+    if not (400 <= w <= 8000 and 300 <= h <= 5000):
+        return None
+    out = {"width": w, "height": h, "x": None, "y": None}
+    x = raw.get("x")
+    y = raw.get("y")
+    if not isinstance(x, bool) and not isinstance(y, bool) and isinstance(x, int) and isinstance(y, int):
+        if -16000 <= x <= 16000 and -16000 <= y <= 16000:
+            out["x"] = x
+            out["y"] = y
+    return out
+
+
+def _build_default_report_lines(path: str, key: str, confidence: float,
+                                tempo: float, duration: float, segments) -> list[str]:
+    lines = [
+        "코드 진행 분석 결과 (참고용 근사치)",
+        f"파일: {path}",
+        f"길이: {_format_time(duration)}   추정 BPM: {_format_bpm(tempo)}",
+        f"추정 조성: {key or '알 수 없음'}  (confidence: {confidence:.2f})",
+        "",
+        "코드 진행:",
+    ]
+    for chord, t0, t1 in segments:
+        lines.append(f"[{_format_time(t0)}-{_format_time(t1)}] {chord}")
+    lines += [
+        "",
+        "※ 본 결과는 자동 분석에 의한 참고용 근사치이며, 실제 코드와 다를 수 있습니다.",
+    ]
+    return lines
+
+
+def _sanitize_recent_entry(raw) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    path = _clean_path_str(raw.get("path"))
+    if not path:
+        return None
+    raw_segments = raw.get("segments")
+    if not isinstance(raw_segments, list) or not raw_segments or len(raw_segments) > 20000:
+        return None
+    segments = []
+    for item in raw_segments:
+        if not isinstance(item, (list, tuple)) or len(item) != 3:
+            return None
+        chord, t0, t1 = item
+        if not isinstance(chord, str) or not chord.strip() or len(chord) > 32:
+            return None
+        s0 = _finite_float(t0, -1.0, min_value=0.0)
+        s1 = _finite_float(t1, -1.0, min_value=0.0)
+        if s0 < 0.0 or s1 < s0:
+            return None
+        segments.append((chord.strip(), s0, s1))
+    duration = _finite_float(raw.get("duration"), segments[-1][2], min_value=0.0)
+    tempo = _finite_float(raw.get("tempo"), 0.0, min_value=0.0, max_value=1000.0)
+    confidence = _finite_float(raw.get("confidence"), 0.0, min_value=0.0, max_value=1.0)
+    key = raw.get("key") if isinstance(raw.get("key"), str) else ""
+    key = key.strip()[:64]
+    use_sevenths = raw.get("use_sevenths") if isinstance(raw.get("use_sevenths"), bool) else True
+    raw_mtime = raw.get("mtime")
+    mtime = None if raw_mtime is None else _finite_float(raw_mtime, -1.0, min_value=0.0)
+    if mtime is not None and mtime < 0.0:
+        mtime = None
+    analyzed_at = _finite_float(raw.get("analyzed_at"), 0.0, min_value=0.0)
+    raw_lines = raw.get("report_lines")
+    if isinstance(raw_lines, list) and raw_lines and all(isinstance(x, str) for x in raw_lines) and len(raw_lines) <= 25000:
+        report_lines = [x[:500] for x in raw_lines]
+    else:
+        report_lines = _build_default_report_lines(path, key, confidence, tempo, duration, segments)
+    return {
+        "path": path,
+        "mtime": mtime,
+        "analyzed_at": analyzed_at,
+        "use_sevenths": use_sevenths,
+        "key": key,
+        "confidence": confidence,
+        "tempo": tempo,
+        "duration": duration,
+        "segments": segments,
+        "report_lines": report_lines,
+    }
+
+
+def _serialize_recent_entry(entry: dict) -> dict:
+    return {
+        "path": entry["path"],
+        "mtime": entry.get("mtime"),
+        "analyzed_at": entry.get("analyzed_at", 0.0),
+        "use_sevenths": bool(entry.get("use_sevenths", True)),
+        "key": entry.get("key", ""),
+        "confidence": float(entry.get("confidence", 0.0)),
+        "tempo": float(entry.get("tempo", 0.0)),
+        "duration": float(entry.get("duration", 0.0)),
+        "segments": [[c, float(t0), float(t1)] for c, t0, t1 in entry.get("segments", ())],
+        "report_lines": list(entry.get("report_lines", ())),
+    }
+
+
+def default_app_state() -> dict:
+    return {
+        "schema_version": STATE_SCHEMA_VERSION,
+        "use_sevenths": True,
+        "last_dir": "",
+        "window_geometry": None,
+        "recent_analyses": [],
+    }
+
+
+def _normalize_app_state(raw) -> dict:
+    state = default_app_state()
+    if not isinstance(raw, dict):
+        return state
+    if isinstance(raw.get("use_sevenths"), bool):
+        state["use_sevenths"] = raw["use_sevenths"]
+    state["last_dir"] = _clean_path_str(raw.get("last_dir"))
+    state["window_geometry"] = _sanitize_geometry(raw.get("window_geometry"))
+    raw_recent = raw.get("recent_analyses")
+    if isinstance(raw_recent, list):
+        seen = set()
+        cleaned = []
+        for item in raw_recent:
+            entry = _sanitize_recent_entry(item)
+            if entry is None:
+                continue
+            norm = os.path.normcase(os.path.abspath(entry["path"]))
+            if norm in seen:
+                continue
+            seen.add(norm)
+            cleaned.append(entry)
+            if len(cleaned) >= MAX_RECENT_ANALYSES:
+                break
+        state["recent_analyses"] = cleaned
+    return state
+
+
+def load_app_state(path: str | os.PathLike[str]) -> dict:
+    """저장된 앱 설정과 최근 분석 목록을 읽는다. 없거나 손상되면 기본값으로 복구한다."""
+    try:
+        raw = _read_plain_json(pathlib.Path(path), _MAX_STATE_BYTES)
+        return _normalize_app_state(raw)
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError, UnicodeDecodeError):
+        return default_app_state()
+
+
+def save_app_state(path: str | os.PathLike[str], state: dict) -> dict:
+    """앱 설정과 최근 분석 목록을 원자적으로 저장한다."""
+    normalized = _normalize_app_state(state)
+    payload = {
+        "schema_version": STATE_SCHEMA_VERSION,
+        "use_sevenths": normalized["use_sevenths"],
+        "last_dir": normalized["last_dir"],
+        "window_geometry": normalized["window_geometry"],
+        "recent_analyses": [_serialize_recent_entry(e) for e in normalized["recent_analyses"]],
+    }
+    _atomic_write_json(pathlib.Path(path), payload)
+    return normalized
+
+
+def build_recent_entry(path: str, result: dict, use_sevenths: bool) -> dict | None:
+    """완료된 분석 결과 dict를 최근 분석 저장 항목으로 변환한다."""
+    segments = result.get("segments")
+    if not segments:
+        return None
+    try:
+        mtime = os.path.getmtime(path) if os.path.isfile(path) else None
+    except OSError:
+        mtime = None
+    raw = {
+        "path": path,
+        "mtime": mtime,
+        "analyzed_at": time.time(),
+        "use_sevenths": bool(use_sevenths),
+        "key": result.get("key", ""),
+        "confidence": result.get("confidence", 0.0),
+        "tempo": result.get("tempo", 0.0),
+        "duration": result.get("duration", 0.0),
+        "segments": list(segments),
+        "report_lines": list(result.get("report_lines") or ()),
+    }
+    return _sanitize_recent_entry(raw)
+
+
+def format_result_text(entry: dict, note: str = "") -> str:
+    """저장된 분석 항목을 결과 창에 표시할 텍스트로 포맷한다."""
+    segments = entry.get("segments") or []
+    duration = float(entry.get("duration", 0.0))
+    tempo = float(entry.get("tempo", 0.0))
+    key = entry.get("key") or "알 수 없음"
+    confidence = float(entry.get("confidence", 0.0))
+    path = entry.get("path") or ""
+    lines = []
+    if note:
+        lines.append(note)
+        lines.append("")
+    lines += [
+        "=" * 60,
+        "코드 진행 분석 결과 (참고용 근사치입니다)",
+        "=" * 60,
+        f"파일: {path}",
+        f"길이: {_format_time(duration)}   추정 BPM: {_format_bpm(tempo)}",
+        f"추정 조성: {key}  (confidence: {confidence:.2f})",
+        "-" * 60,
+        "  ".join(f"[{_format_time(t0)}-{_format_time(t1)}] {chord}" for chord, t0, t1 in segments),
+        "-" * 60,
+    ]
+    for ln in entry.get("report_lines") or ():
+        if ln.startswith("감지된 흔한 코드 패턴:"):
+            lines.append(ln)
+            break
+    lines += [
+        "",
+        "※ 본 결과는 자동 분석에 의한 참고용 근사치이며, 실제 코드와 다를 수 있습니다.",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+# --- 단일 인스턴스 간 파일 전달 (로컬 IPC) ---
+
+class _InstanceServer:
+    """이미 실행 중인 창이 두 번째 실행의 파일 경로·활성화 요청을 받는다."""
+
+    def __init__(self, ipc_path: pathlib.Path, on_message):
+        self.ipc_path = pathlib.Path(ipc_path)
+        self._on_message = on_message
+        self.token = secrets.token_hex(32)
+        self._stop = threading.Event()
+        self._sock = None
+        self._thread = None
+        self.port = 0
+
+    def start(self) -> bool:
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.bind(("127.0.0.1", 0))
+            sock.listen(5)
+            sock.settimeout(0.4)
+            self._sock = sock
+            self.port = sock.getsockname()[1]
+            _atomic_write_json(self.ipc_path, {
+                "port": self.port,
+                "token": self.token,
+                "pid": os.getpid(),
+            })
+        except OSError:
+            self.close()
+            return False
+        self._thread = threading.Thread(target=self._serve, name="ssak-chord-ipc", daemon=True)
+        self._thread.start()
+        return True
+
+    def _serve(self):
+        while not self._stop.is_set() and self._sock is not None:
+            try:
+                conn, _addr = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                with conn:
+                    conn.settimeout(1.0)
+                    chunks = []
+                    total = 0
+                    while total < _MAX_IPC_BYTES:
+                        chunk = conn.recv(min(1024, _MAX_IPC_BYTES - total))
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        total += len(chunk)
+                        if b"\n" in chunk:
+                            break
+                    raw = b"".join(chunks).split(b"\n", 1)[0]
+                    msg = json.loads(raw.decode("utf-8"))
+                    if not isinstance(msg, dict):
+                        continue
+                    tok = msg.get("token")
+                    if not isinstance(tok, str) or not secrets.compare_digest(tok, self.token):
+                        continue
+                    self._on_message(msg)
+                    conn.sendall(b'{"ok":true}\n')
+            except (OSError, ValueError, UnicodeDecodeError):
+                pass
+
+    def close(self):
+        self._stop.set()
+        sock, self._sock = self._sock, None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        try:
+            current = _read_plain_json(self.ipc_path, _MAX_IPC_BYTES)
+            if isinstance(current, dict) and current.get("token") == self.token:
+                self.ipc_path.unlink(missing_ok=True)
+        except (OSError, ValueError, UnicodeDecodeError):
+            pass
+
+
+def send_to_running_instance(config_dir: str | os.PathLike[str],
+                             file_path: str | None = None,
+                             timeout: float = 1.5) -> bool:
+    """실행 중인 첫 번째 인스턴스에 파일 경로 또는 창 활성화 요청을 전달한다."""
+    ipc_path = pathlib.Path(config_dir) / "instance.json"
+    try:
+        info = _read_plain_json(ipc_path, _MAX_IPC_BYTES)
+    except (OSError, ValueError, UnicodeDecodeError):
+        return False
+    if not isinstance(info, dict):
+        return False
+    port = info.get("port")
+    token = info.get("token")
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        return False
+    if not isinstance(token, str) or not token:
+        return False
+    payload = {
+        "token": token,
+        "action": "open" if file_path else "focus",
+        "path": os.path.abspath(file_path) if file_path else "",
+    }
+    try:
+        data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        if len(data) > _MAX_IPC_BYTES:
+            return False
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout) as conn:
+            conn.settimeout(timeout)
+            conn.sendall(data)
+            resp = conn.recv(256)
+        reply = json.loads(resp.decode("utf-8").strip())
+        return isinstance(reply, dict) and reply.get("ok") is True
+    except (OSError, ValueError, UnicodeDecodeError):
+        return False
+
+
+# --- Windows 창 파일 끌어다 놓기 (WM_DROPFILES, 외부 패키지 불필요) ---
+
+class _Win32DropTarget:
+    """tkinter 최상위 창에 Win32 DragAcceptFiles / WM_DROPFILES 를 연결한다."""
+
+    WM_DROPFILES = 0x0233
+    WM_COPYGLOBALDATA = 0x0049
+    GWLP_WNDPROC = -4
+    GA_ROOT = 2
+    MSGFLT_ALLOW = 1
+
+    def __init__(self, root: tk.Tk, on_drop):
+        self._root = root
+        self._on_drop = on_drop
+        self._hwnd = None
+        self._orig_proc = None
+        self._cb = None
+        self._user32 = None
+        self._shell32 = None
+        self._set_wndproc = None
+
+    def install(self) -> bool:
+        if sys.platform != "win32":
+            return False
+        try:
+            import ctypes
+            import ctypes.wintypes as wt
+
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+
+            LRESULT = ctypes.c_ssize_t
+            WPARAM = ctypes.c_size_t
+            LPARAM = ctypes.c_ssize_t
+            WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wt.HWND, wt.UINT, WPARAM, LPARAM)
+
+            user32.GetAncestor.argtypes = [wt.HWND, wt.UINT]
+            user32.GetAncestor.restype = wt.HWND
+            set_fn = getattr(user32, "SetWindowLongPtrW", None) or user32.SetWindowLongW
+            set_fn.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_void_p]
+            set_fn.restype = ctypes.c_void_p
+            user32.CallWindowProcW.argtypes = [ctypes.c_void_p, wt.HWND, wt.UINT, WPARAM, LPARAM]
+            user32.CallWindowProcW.restype = LRESULT
+            shell32.DragAcceptFiles.argtypes = [wt.HWND, wt.BOOL]
+            shell32.DragAcceptFiles.restype = None
+            shell32.DragQueryFileW.argtypes = [ctypes.c_void_p, wt.UINT, wt.LPWSTR, wt.UINT]
+            shell32.DragQueryFileW.restype = wt.UINT
+            shell32.DragFinish.argtypes = [ctypes.c_void_p]
+            shell32.DragFinish.restype = None
+
+            self._root.update_idletasks()
+            child_hwnd = int(self._root.winfo_id())
+            hwnd = user32.GetAncestor(child_hwnd, self.GA_ROOT) or child_hwnd
+            if not hwnd:
+                return False
+
+            # 권한 필터(UIPI) 허용 시도 (실패해도 일반 드롭에는 영향 없음)
+            try:
+                user32.ChangeWindowMessageFilterEx.argtypes = [
+                    wt.HWND, wt.UINT, wt.DWORD, ctypes.c_void_p,
+                ]
+                user32.ChangeWindowMessageFilterEx.restype = wt.BOOL
+                user32.ChangeWindowMessageFilterEx(hwnd, self.WM_DROPFILES, self.MSGFLT_ALLOW, None)
+                user32.ChangeWindowMessageFilterEx(hwnd, self.WM_COPYGLOBALDATA, self.MSGFLT_ALLOW, None)
+            except (AttributeError, OSError):
+                pass
+
+            def _wndproc(h, msg, wp, lp):
+                if msg == self.WM_DROPFILES:
+                    hdrop = ctypes.c_void_p(wp)
+                    dropped_path = ""
+                    try:
+                        count = shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)
+                        if count > 0:
+                            length = shell32.DragQueryFileW(hdrop, 0, None, 0)
+                            if length > 0:
+                                buf = ctypes.create_unicode_buffer(length + 1)
+                                shell32.DragQueryFileW(hdrop, 0, buf, length + 1)
+                                dropped_path = buf.value
+                    finally:
+                        shell32.DragFinish(hdrop)
+                    if dropped_path:
+                        try:
+                            self._root.after(0, lambda p=dropped_path: self._on_drop(p))
+                        except tk.TclError:
+                            pass
+                    return 0
+                if self._orig_proc:
+                    return user32.CallWindowProcW(self._orig_proc, h, msg, wp, lp)
+                return 0
+
+            cb = WNDPROC(_wndproc)
+            shell32.DragAcceptFiles(hwnd, True)
+            orig = set_fn(hwnd, self.GWLP_WNDPROC, ctypes.cast(cb, ctypes.c_void_p))
+            if not orig:
+                shell32.DragAcceptFiles(hwnd, False)
+                return False
+
+            self._hwnd = hwnd
+            self._orig_proc = orig
+            self._cb = cb
+            self._user32 = user32
+            self._shell32 = shell32
+            self._set_wndproc = set_fn
+            return True
+        except Exception:
+            return False
+
+    def uninstall(self):
+        hwnd, orig = self._hwnd, self._orig_proc
+        self._hwnd = None
+        self._orig_proc = None
+        if hwnd and orig and self._set_wndproc is not None:
+            try:
+                self._set_wndproc(hwnd, self.GWLP_WNDPROC, orig)
+            except Exception:
+                pass
+        if hwnd and self._shell32 is not None:
+            try:
+                self._shell32.DragAcceptFiles(hwnd, False)
+            except Exception:
+                pass
+        self._cb = None
 
 
 # --- 분석 워커 ---
@@ -290,8 +905,11 @@ def explain_failure(raw: str) -> tuple[str, str]:
         return ("파일이 옮겨졌거나 이름이 바뀌었거나, USB·네트워크 드라이브 연결이 끊겼을 수 있습니다.",
                 "파일 위치를 확인한 뒤 다시 선택해 주세요.")
     if "지원하지 않는 포맷" in raw:
+        if ".m4a" in raw.lower():
+            return ("m4a(AAC) 형식은 배포 파일에 디코더가 포함되어 있지 않아 직접 읽을 수 없습니다.",
+                    "mp3, wav, flac, ogg 중 하나로 변환한 뒤 다시 선택해 주세요.")
         return ("이 앱이 읽을 수 없는 파일 형식입니다.",
-                "mp3, wav, flac, m4a, ogg 중 하나로 변환한 뒤 다시 선택해 주세요.")
+                "mp3, wav, flac, ogg 중 하나로 변환한 뒤 다시 선택해 주세요.")
     if "MemoryError" in raw or "Unable to allocate" in raw:
         return ("곡이 너무 길어 메모리가 부족합니다.",
                 "다른 프로그램을 닫고 다시 시도하거나, 곡을 짧게 잘라 분석해 주세요.")
@@ -313,6 +931,44 @@ def shorten_middle(text: str, limit: int = 60) -> str:
     return text[:head] + "…" + text[-(limit - head - 1):]
 
 
+def _asset_path(name: str) -> pathlib.Path:
+    """번들 실행 파일(_MEIPASS)과 소스 실행 모두에서 assets/brand 경로를 찾는다."""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return pathlib.Path(base) / "assets" / "brand" / name
+
+
+def _fit_aspect_size(src_w: int, src_h: int, max_w: int, max_h: int) -> tuple[int, int]:
+    """원본 비율을 유지하면서 max_w x max_h 안에 맞추는 크기를 계산한다."""
+    if src_w <= 0 or src_h <= 0:
+        return max(1, max_w), max(1, max_h)
+    scale = min(max(1, max_w) / src_w, max(1, max_h) / src_h, 1.0)
+    return max(1, round(src_w * scale)), max(1, round(src_h * scale))
+
+
+def _render_banner_photo(master, path: pathlib.Path, max_w: int, max_h: int):
+    """내장 가로형 배너 이미지를 원본 비율 그대로 축소해 PhotoImage로 만든다 (오프라인 전용)."""
+    if not path.is_file():
+        return None
+    try:
+        pil_image = importlib.import_module("PIL.Image")
+        with pil_image.open(path) as im:
+            rgb = im.convert("RGB")
+            tw, th = _fit_aspect_size(rgb.width, rgb.height, max_w, max_h)
+            resampling = getattr(pil_image, "Resampling", pil_image)
+            resized = rgb.resize((tw, th), resampling.LANCZOS)
+            buf = io.BytesIO()
+            resized.save(buf, format="PPM")
+            return tk.PhotoImage(master=master, data=buf.getvalue())
+    except Exception:
+        pass
+    try:
+        raw = tk.PhotoImage(master=master, file=str(path))
+        factor = max(1, math.ceil(max(raw.width() / max(1, max_w), raw.height() / max(1, max_h))))
+        return raw.subsample(factor, factor) if factor > 1 else raw
+    except (tk.TclError, OSError):
+        return None
+
+
 def _estimate_lines(text: str, width: int = 48) -> int:
     return sum(max(1, (len(line) + width - 1) // width) for line in text.splitlines()) or 1
 
@@ -321,24 +977,43 @@ class App:
     MAX_DIALOG_BODY_LINES = 12
     SCROLL_BODY_THRESHOLD = 8
 
-    def __init__(self, root: tk.Tk):
+    def __init__(self, root: tk.Tk, config_dir: str | os.PathLike[str] | None = None,
+                 *, start_ipc: bool = True, enable_drop: bool = True,
+                 startup_file: str | None = None):
         self.root = root
+        self._config_dir = pathlib.Path(config_dir) if config_dir is not None else default_config_dir()
+        self._state_path = self._config_dir / "state.json"
+        self._update_prefs_path = self._config_dir / "update_prefs.json"
+        self._ipc_path = self._config_dir / "instance.json"
+        self._state = load_app_state(self._state_path)
+        self._update_prefs = ssak_update.load_alert_prefs(self._update_prefs_path)
+
         self.q = queue.Queue()
         self.running = False
         self.exporting = False
         self.last_input = None
+        self.result_input = None
         self.last_saved = None
-        self.result = {}  # 워커가 채우는 분석 결과 (segments)
+        self.result = {}  # 현재 표시 중인 분석 결과 (segments)
+        self._worker_result = None
+        self._analyzing_input = None
+        self._analyzing_sevenths = True
+        self._backup_result = None
+        self._rendered_result_text = ""
         self._result_id = 0
         self._active_dialog = None
         self._dialog_queue = collections.deque()
         self._cancel = threading.Event()
         self._closed = False
+        self._drop_target = None
+        self._ipc_server = None
+        self._last_update_info = None
+        self._poll_after_id = None
 
         root.title("음원 코드/조성 분석기")
         self.scale = max(1.0, root.winfo_fpixels("1i") / 96)
-        root.geometry(f"{self.px(760)}x{self.px(560)}")
         root.minsize(self.px(640), self.px(420))
+        self._apply_saved_geometry()
         root.protocol("WM_DELETE_WINDOW", self.on_close)
 
         # --- 상단: 파일 선택 + 실행 버튼 ---
@@ -352,8 +1027,9 @@ class App:
                                       state="disabled")
         self.analyze_btn.pack(side="left", padx=(6, 0))
 
-        self.sevenths_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(top, text="7th 코드 인식", variable=self.sevenths_var
+        self.sevenths_var = tk.BooleanVar(value=bool(self._state.get("use_sevenths", True)))
+        ttk.Checkbutton(top, text="7th 코드 인식", variable=self.sevenths_var,
+                        command=self.on_toggle_sevenths
                         ).pack(side="left", padx=(8, 0))
 
         # 내보내기 버튼들 (분석 완료 후 활성화 — 저장은 사용자가 원할 때만)
@@ -369,22 +1045,43 @@ class App:
                                   state="disabled")
         self.doc_btn.pack(side="right")
 
-        self.path_var = tk.StringVar(value="mp3 / wav / flac / m4a / ogg 파일을 선택하세요")
-        ttk.Label(root, textvariable=self.path_var, foreground="#555", padding=(12, 0, 10, 6)
+        self.path_var = tk.StringVar(value="mp3 / wav / flac / ogg 파일을 선택하거나 창 안으로 끌어다 놓으세요")
+        ttk.Label(root, textvariable=self.path_var, foreground="#555", padding=(12, 0, 10, 4)
                   ).pack(fill="x")
 
+        # --- 최근 분석 목록 (다시 분석하지 않고 열기) ---
+        recent_row = ttk.Frame(root, padding=(10, 0, 10, 6))
+        recent_row.pack(fill="x")
+        ttk.Label(recent_row, text="최근 분석:").pack(side="left")
+        self.recent_var = tk.StringVar(value="")
+        self.recent_combo = ttk.Combobox(recent_row, textvariable=self.recent_var, state="readonly")
+        self.recent_combo.pack(side="left", fill="x", expand=True, padx=(6, 6))
+        self.recent_combo.bind("<<ComboboxSelected>>", self._on_recent_selected)
+        self.clear_recent_btn = ttk.Button(recent_row, text="목록 비우기", command=self.clear_recent_analyses,
+                                           state="disabled")
+        self.clear_recent_btn.pack(side="right")
+
         # --- 하단 요소는 창이 작아도 잘리지 않게 본문보다 먼저 배치한다 ---
-        # 추천 도구(AD) 한 줄 배너 (OFFCUT STUDIO) — 고정 문구라 오프라인에서도 그대로다
-        adbar = tk.Frame(root, bg="#28324c")
-        adbar.pack(fill="x", side="bottom")
-        tk.Button(adbar, text="보러가기", command=lambda: self.visit(OFFCUT_URL),
-                  bg="#3a4668", fg="#ffffff", activebackground="#4a577c",
-                  activeforeground="#ffffff", relief="flat", bd=0, cursor="hand2",
-                  font=("Malgun Gothic", 8), padx=8, pady=1
-                  ).pack(side="right", padx=10, pady=4)
-        tk.Label(adbar, text="추천 도구 · AD  |  OFFCUT STUDIO — 긴 영상, 컷만 쏙쏙 뽑는 프리미어 편집 가속기",
-                 bg="#28324c", fg="#cdd3e2", font=("Malgun Gothic", 8), anchor="w"
-                 ).pack(side="left", fill="x", expand=True, padx=(10, 0))
+        # OFFCUT 가로형 이미지 배너 (앱 내장 banner.png — 오프라인에서도 동일하게 표시)
+        self._ad_banner_path = _asset_path("banner.png")
+        self._ad_banner_photo = None
+        self._ad_banner_last_w = 0
+        self.adbar = tk.Frame(root, bg=OFFCUT_BANNER_BG, cursor="hand2")
+        self.adbar.pack(fill="x", side="bottom")
+        self.ad_badge = tk.Label(
+            self.adbar, text="AD", bg="#0d1638", fg="#ffffff",
+            font=("Malgun Gothic", 8, "bold"), padx=6, pady=2, cursor="hand2",
+        )
+        self.ad_badge.pack(side="left", padx=(8, 4), pady=4)
+        self.ad_banner_label = tk.Label(
+            self.adbar, text=OFFCUT_ALT_TEXT, bg=OFFCUT_BANNER_BG, fg="#ffffff",
+            font=("Malgun Gothic", 9, "bold"), anchor="center", cursor="hand2",
+        )
+        self.ad_banner_label.pack(side="left", fill="x", expand=True, padx=(4, 8), pady=2)
+        for widget in (self.adbar, self.ad_badge, self.ad_banner_label):
+            widget.bind("<Button-1>", lambda _e: self.visit(OFFCUT_URL))
+        self._update_ad_banner_image(self.px(760))
+        self.adbar.bind("<Configure>", self._on_adbar_configure)
 
         # 상태바 + 완료 후 폴더 열기 + 업데이트 확인
         bar = ttk.Frame(root, padding=(10, 2))
@@ -397,6 +1094,24 @@ class App:
         self.status_label = ttk.Label(bar, textvariable=self.status_var)
         self.status_label.pack(side="left", fill="x", expand=True)
 
+        # 업데이트 알림 설정 줄
+        update_row = ttk.Frame(root, padding=(10, 0, 10, 2))
+        update_row.pack(fill="x", side="bottom")
+        self.auto_update_var = tk.BooleanVar(value=bool(self._update_prefs.auto_check_enabled))
+        self.auto_update_check = ttk.Checkbutton(
+            update_row,
+            text="시작 시 업데이트 확인",
+            variable=self.auto_update_var,
+            command=self.on_toggle_auto_update,
+        )
+        self.auto_update_check.pack(side="left")
+        ttk.Label(update_row, text="꺼도 안전 확인을 위해 한 번 접속합니다",
+                  foreground="#666").pack(side="left", padx=(8, 0))
+        self.clear_suppression_btn = ttk.Button(
+            update_row, text="알림 숨김 해제", command=self.clear_update_suppression
+        )
+        self._refresh_update_suppression_ui()
+
         # --- 진행바 (6단계 진행 상황을 [n/6] 마커로 파싱해서 표시) ---
         progress_row = ttk.Frame(root)
         progress_row.pack(fill="x", padx=10)
@@ -406,10 +1121,18 @@ class App:
         self.progress = ttk.Progressbar(progress_row, mode="determinate", maximum=100)
         self.progress.pack(side="left", fill="x", expand=True)
 
+        # --- 현재 표시 중인 분석 결과 배너 (어느 곡의 결과인지 명확히 표시) ---
+        self.result_banner_var = tk.StringVar(value="표시 중인 분석 결과 없음")
+        self.result_banner = ttk.Label(
+            root, textvariable=self.result_banner_var, foreground="#1f3b64",
+            font=("Malgun Gothic", 9, "bold"), padding=(12, 6, 10, 0),
+        )
+        self.result_banner.pack(fill="x")
+
         # --- 결과 출력 ---
         self.text = ScrolledText(root, wrap="word", font=("Malgun Gothic", 10),
                                  state="disabled", padx=8, pady=8)
-        self.text.pack(fill="both", expand=True, padx=10, pady=10)
+        self.text.pack(fill="both", expand=True, padx=10, pady=(4, 8))
 
         self._update_results = queue.Queue()
         self._update_installing = False
@@ -419,13 +1142,61 @@ class App:
             UpdateConfig("ssakssak-chord-analyzer", "SsakSsakChordAnalyzer.exe", "portable", "SsakSsak Chord Analyzer"),
             APP_VERSION, self._update_results.put)
         self._update_client.recover()
-        self._start_update_check()
+        self._start_update_check(manual=False)
 
+        self._refresh_recent_combo()
+
+        # 탐색기에서 exe 아이콘 위에 파일을 끌어다 놓고 실행한 경우: 경로만 채워둔다
+        initial_file = startup_file
+        if initial_file is None and len(sys.argv) == 2 and os.path.isfile(sys.argv[1]):
+            initial_file = sys.argv[1]
+
+        recent = self._state.get("recent_analyses") or []
+        if recent:
+            self.load_recent_analysis(0, select_file=(initial_file is None))
+            if initial_file:
+                self.set_file(initial_file)
+        else:
+            self._show_welcome_text()
+            if initial_file:
+                self.set_file(initial_file)
+
+        if enable_drop:
+            self._drop_target = _Win32DropTarget(root, self.handle_dropped_file)
+            self._drop_target.install()
+
+        if start_ipc:
+            self._ipc_server = _InstanceServer(self._ipc_path, self._on_ipc_message)
+            self._ipc_server.start()
+
+        self._poll_after_id = root.after(100, self.poll_queue)
+
+    def _on_adbar_configure(self, event):
+        width = getattr(event, "width", 0)
+        if width >= 200 and abs(width - getattr(self, "_ad_banner_last_w", 0)) >= 16:
+            self._update_ad_banner_image(width)
+
+    def _update_ad_banner_image(self, container_width: int):
+        badge_reserve = self.px(64)
+        max_w = max(self.px(200), int(container_width) - badge_reserve)
+        max_h = self.px(64)
+        photo = _render_banner_photo(self.root, self._ad_banner_path, max_w, max_h)
+        self._ad_banner_last_w = int(container_width)
+        if photo is not None:
+            self._ad_banner_photo = photo
+            self.ad_banner_label.config(image=photo, text=OFFCUT_ALT_TEXT, compound="none")
+        else:
+            self._ad_banner_photo = None
+            self.ad_banner_label.config(image="", text=OFFCUT_ALT_TEXT)
+
+    def _show_welcome_text(self):
+        self.clear()
         self.append(
             "음원 코드/조성 분석기\n"
             "─────────────────────────────────────\n"
-            "1. [음원 파일 열기] 버튼으로 파일을 선택하고\n"
+            "1. [음원 파일 열기] 버튼으로 파일을 선택하거나 창 안으로 끌어다 놓고\n"
             "2. [▶ 분석 시작] 버튼을 누르면 분석이 시작됩니다.\n\n"
+            "지원 형식: mp3 / wav / flac / ogg\n"
             "분석이 끝나면 조성(스케일), BPM, 코드 진행이 여기에 표시됩니다.\n"
             "파일은 자동으로 만들어지지 않고, 필요할 때만 버튼으로 저장하세요:\n"
             "  📄 문서 내보내기 — 분석 결과 텍스트(.txt)\n"
@@ -435,11 +1206,291 @@ class App:
             "※ 결과는 참고용 근사치입니다.\n"
         )
 
-        # 탐색기에서 exe 아이콘 위에 파일을 끌어다 놓고 실행한 경우: 경로만 채워둔다
-        if len(sys.argv) == 2 and os.path.isfile(sys.argv[1]):
-            self.set_file(sys.argv[1])
+    # --- 설정·상태 저장/복원 ---
 
-        root.after(100, self.poll_queue)
+    def _apply_saved_geometry(self):
+        min_w, min_h = self.px(640), self.px(420)
+        default_w, default_h = self.px(760), self.px(560)
+        geom = self._state.get("window_geometry")
+        screen_w = max(min_w, self.root.winfo_screenwidth())
+        screen_h = max(min_h, self.root.winfo_screenheight())
+        if isinstance(geom, dict):
+            w = max(min_w, min(int(geom.get("width", default_w)), screen_w))
+            h = max(min_h, min(int(geom.get("height", default_h)), screen_h))
+            x, y = geom.get("x"), geom.get("y")
+            if isinstance(x, int) and isinstance(y, int):
+                vx = self.root.winfo_vrootx()
+                vy = self.root.winfo_vrooty()
+                vw = max(screen_w, self.root.winfo_vrootwidth())
+                vh = max(screen_h, self.root.winfo_vrootheight())
+                if vx - 100 <= x <= vx + vw - 120 and vy - 40 <= y <= vy + vh - 120:
+                    self.root.geometry(f"{w}x{h}+{x}+{y}")
+                    return
+            self.root.geometry(f"{w}x{h}")
+        else:
+            self.root.geometry(f"{default_w}x{default_h}")
+
+    def _capture_window_geometry(self):
+        if getattr(self, "_state", None) is None:
+            return
+        try:
+            if self.root.state() == "iconic":
+                return
+            w = int(self.root.winfo_width())
+            h = int(self.root.winfo_height())
+            x = int(self.root.winfo_x())
+            y = int(self.root.winfo_y())
+            if w < 200 or h < 200:
+                m = _GEOMETRY_RE.match(self.root.geometry())
+                if not m:
+                    return
+                w, h = int(m.group(1)), int(m.group(2))
+                x = int(m.group(3)) if m.group(3) is not None else None
+                y = int(m.group(4)) if m.group(4) is not None else None
+            geom = _sanitize_geometry({"width": w, "height": h, "x": x, "y": y})
+            if geom is not None:
+                self._state["window_geometry"] = geom
+        except (tk.TclError, AttributeError, ValueError, TypeError):
+            pass
+
+    def _save_state(self):
+        state = getattr(self, "_state", None)
+        state_path = getattr(self, "_state_path", None)
+        if state is None or state_path is None:
+            return
+        try:
+            self._state = save_app_state(state_path, state)
+        except OSError:
+            pass
+
+    def on_toggle_sevenths(self):
+        if getattr(self, "_state", None) is not None:
+            self._state["use_sevenths"] = bool(self.sevenths_var.get())
+            self._save_state()
+
+    def _has_update_suppression(self) -> bool:
+        prefs = getattr(self, "_update_prefs", None)
+        if prefs is None:
+            return False
+        return bool(prefs.skipped_version or prefs.is_snoozed())
+
+    def _refresh_update_suppression_ui(self):
+        btn = getattr(self, "clear_suppression_btn", None)
+        if btn is None:
+            return
+        if self._has_update_suppression():
+            if not btn.winfo_manager():
+                btn.pack(side="right")
+        else:
+            btn.pack_forget()
+
+    def on_toggle_auto_update(self):
+        enabled = bool(self.auto_update_var.get())
+        prefs_path = getattr(self, "_update_prefs_path", None)
+        if prefs_path is not None:
+            try:
+                self._update_prefs = ssak_update.set_auto_check_enabled(prefs_path, enabled)
+            except OSError:
+                self._update_prefs = ssak_update.UpdateAlertPrefs(
+                    auto_check_enabled=enabled,
+                    snooze_until=getattr(self._update_prefs, "snooze_until", None),
+                    skipped_version=getattr(self._update_prefs, "skipped_version", None),
+                )
+        else:
+            self._update_prefs = ssak_update.UpdateAlertPrefs(auto_check_enabled=enabled)
+        self.status_var.set(
+            "시작 시 자동 업데이트 확인을 켰습니다"
+            if enabled else "시작 시 자동 업데이트 확인을 껐습니다 (안전 확인만 수행)"
+        )
+
+    def clear_update_suppression(self):
+        prefs_path = getattr(self, "_update_prefs_path", None)
+        if prefs_path is not None:
+            try:
+                self._update_prefs = ssak_update.clear_alert_suppression(prefs_path)
+            except OSError:
+                self._update_prefs.snooze_until = None
+                self._update_prefs.skipped_version = None
+        else:
+            self._update_prefs.snooze_until = None
+            self._update_prefs.skipped_version = None
+        self._refresh_update_suppression_ui()
+        self.status_var.set("업데이트 알림 숨김 설정을 해제했습니다")
+
+    # --- 최근 분석 목록 ---
+
+    def _recent_label(self, entry: dict) -> str:
+        name = shorten_middle(os.path.basename(entry.get("path", "")), 36)
+        key = entry.get("key") or "조성 없음"
+        bpm = _format_bpm(entry.get("tempo", 0.0))
+        dur = _format_time(entry.get("duration", 0.0))
+        return f"{name} — {key} · {bpm} BPM · {dur}"
+
+    def _refresh_recent_combo(self):
+        combo = getattr(self, "recent_combo", None)
+        clear_btn = getattr(self, "clear_recent_btn", None)
+        if combo is None:
+            return
+        recent = (getattr(self, "_state", None) or {}).get("recent_analyses") or []
+        labels = [self._recent_label(e) for e in recent]
+        combo["values"] = labels
+        if labels:
+            cur_input = getattr(self, "result_input", None)
+            idx = 0
+            if cur_input:
+                norm_cur = os.path.normcase(os.path.abspath(cur_input))
+                for i, e in enumerate(recent):
+                    if os.path.normcase(os.path.abspath(e["path"])) == norm_cur:
+                        idx = i
+                        break
+            combo.current(idx)
+            if clear_btn is not None:
+                clear_btn.config(state="normal" if not self.busy else "disabled")
+        else:
+            self.recent_var.set("저장된 최근 분석 없음")
+            if clear_btn is not None:
+                clear_btn.config(state="disabled")
+
+    def _on_recent_selected(self, _event=None):
+        if self.busy or self._update_installing:
+            return
+        combo = getattr(self, "recent_combo", None)
+        if combo is None:
+            return
+        idx = combo.current()
+        if idx >= 0:
+            self.load_recent_analysis(idx, select_file=True)
+
+    def load_recent_analysis(self, index: int, *, select_file: bool = True) -> bool:
+        recent = (getattr(self, "_state", None) or {}).get("recent_analyses") or []
+        if not (0 <= index < len(recent)):
+            return False
+        entry = recent[index]
+        path = entry["path"]
+        self.result = {
+            "segments": list(entry["segments"]),
+            "key": entry.get("key", ""),
+            "confidence": entry.get("confidence", 0.0),
+            "duration": entry.get("duration", 0.0),
+            "tempo": entry.get("tempo", 0.0),
+            "report_lines": list(entry.get("report_lines") or ()),
+        }
+        self.result_input = path
+        if select_file:
+            self.last_input = path
+            self.path_var.set(shorten_middle(path))
+        self._result_id = getattr(self, "_result_id", 0) + 1
+        self.progress["value"] = 100
+        self.folder_btn.pack_forget()
+
+        note = ""
+        if not os.path.isfile(path):
+            note = "[안내] 저장된 최근 분석 결과입니다 (원본 음원 파일을 찾을 수 없지만 내보내기는 가능합니다)."
+        elif entry.get("mtime") is not None:
+            try:
+                if abs(os.path.getmtime(path) - float(entry["mtime"])) > 1.0:
+                    note = "[안내] 저장된 최근 분석 결과입니다 (원본 음원 파일이 변경되었을 수 있습니다)."
+            except OSError:
+                pass
+        rendered = format_result_text(entry, note=note)
+        self._rendered_result_text = rendered
+        if getattr(self, "text", None) is not None:
+            self.clear()
+            self.append(rendered)
+        self._update_result_banner()
+        self._refresh_recent_combo()
+        self.refresh_buttons()
+        self.status_var.set(
+            "최근 분석 결과를 불러왔습니다 (다시 분석하지 않고 내보내기 가능)"
+            if not note else note.replace("[안내] ", "")
+        )
+        return True
+
+    def clear_recent_analyses(self):
+        if self.busy or getattr(self, "_state", None) is None:
+            return
+        self._state["recent_analyses"] = []
+        self._save_state()
+        self._refresh_recent_combo()
+        self.status_var.set("최근 분석 목록을 비웠습니다")
+
+    def _record_recent_analysis(self, path: str, result: dict, use_sevenths: bool):
+        if getattr(self, "_state", None) is None:
+            return
+        entry = build_recent_entry(path, result, use_sevenths)
+        if entry is None:
+            return
+        norm = os.path.normcase(os.path.abspath(entry["path"]))
+        existing = [
+            e for e in (self._state.get("recent_analyses") or [])
+            if os.path.normcase(os.path.abspath(e["path"])) != norm
+        ]
+        self._state["recent_analyses"] = [entry, *existing][:MAX_RECENT_ANALYSES]
+        self._save_state()
+        self._refresh_recent_combo()
+
+    def _update_result_banner(self):
+        banner_var = getattr(self, "result_banner_var", None)
+        if banner_var is None:
+            return
+        if not self.result.get("segments"):
+            banner_var.set("표시 중인 분석 결과 없음")
+            return
+        src = getattr(self, "result_input", None) or self.last_input or ""
+        name = shorten_middle(os.path.basename(src), 40) if src else "알 수 없는 곡"
+        key = self.result.get("key") or ""
+        tempo = self.result.get("tempo", 0.0)
+        meta = []
+        if key:
+            meta.append(key)
+        if tempo and tempo > 0:
+            meta.append(f"{float(tempo):.1f} BPM")
+        summary = f" ({' · '.join(meta)})" if meta else ""
+        if self.last_input and src and os.path.normcase(os.path.abspath(self.last_input)) != os.path.normcase(os.path.abspath(src)):
+            sel_name = shorten_middle(os.path.basename(self.last_input), 32)
+            banner_var.set(f"표시 중인 결과: {name}{summary}  —  선택 파일: {sel_name} ([▶ 분석 시작] 전)")
+        else:
+            banner_var.set(f"표시 중인 결과: {name}{summary}")
+
+    # --- 드래그 앤 드롭 · 실행 중 인스턴스 전달 ---
+
+    def _bring_to_front(self):
+        try:
+            self.root.deiconify()
+            self.root.lift()
+            if sys.platform == "win32":
+                self.root.attributes("-topmost", True)
+                self.root.after(150, lambda: self.root.attributes("-topmost", False) if not self._closed else None)
+            self.root.focus_force()
+        except tk.TclError:
+            pass
+
+    def _on_ipc_message(self, msg: dict):
+        path = msg.get("path") if isinstance(msg, dict) else ""
+        self.q.put(lambda p=path: self._handle_ipc_on_ui(p))
+
+    def _handle_ipc_on_ui(self, path: str):
+        self._bring_to_front()
+        if path:
+            self.handle_dropped_file(path)
+
+    def handle_dropped_file(self, path: str):
+        """창으로 끌어다 놓거나 두 번째 실행에서 전달된 파일을 처리한다."""
+        if not path or not os.path.isfile(path):
+            self.status_var.set("파일을 찾을 수 없습니다. 다른 파일을 선택해 주세요.")
+            return
+        if self._update_installing or self.busy:
+            self.status_var.set("작업 중에는 파일을 바꿀 수 없습니다. 현재 작업이 끝난 뒤 다시 놓아 주세요.")
+            return
+        ext = os.path.splitext(path)[1].lower()
+        if ext not in SUPPORTED_AUDIO_EXTS:
+            if ext == ".m4a":
+                self.status_var.set("m4a 형식은 현재 지원하지 않습니다 — mp3 / wav / flac / ogg로 변환해 주세요")
+            else:
+                self.status_var.set(f"지원하지 않는 형식입니다 ({ext or '확장자 없음'}) — mp3 / wav / flac / ogg 지원")
+            return
+        self.set_file(path)
+        self._bring_to_front()
 
     # --- 공통 ---
 
@@ -579,9 +1630,34 @@ class App:
         else:
             self.quit()
 
+    def _cleanup_resources(self):
+        poll_id = getattr(self, "_poll_after_id", None)
+        if poll_id is not None:
+            self._poll_after_id = None
+            try:
+                self.root.after_cancel(poll_id)
+            except (tk.TclError, AttributeError):
+                pass
+        self._capture_window_geometry()
+        if getattr(self, "sevenths_var", None) is not None and getattr(self, "_state", None) is not None:
+            try:
+                self._state["use_sevenths"] = bool(self.sevenths_var.get())
+            except tk.TclError:
+                pass
+        self._save_state()
+        drop = getattr(self, "_drop_target", None)
+        if drop is not None:
+            self._drop_target = None
+            drop.uninstall()
+        ipc = getattr(self, "_ipc_server", None)
+        if ipc is not None:
+            self._ipc_server = None
+            ipc.close()
+
     def quit(self):
         self._cancel.set()
         self._update_client.cancel()  # 받아 둔 업데이트 파일 정리
+        self._cleanup_resources()
         self._closed = True
         if getattr(self, "_dialog_queue", None):
             self._dialog_queue.clear()
@@ -593,21 +1669,34 @@ class App:
     def pick_file(self):
         if self._update_installing or self.busy:
             return
-        path = filedialog.askopenfilename(title="분석할 음원 파일 선택",
-                                          filetypes=AUDIO_FILETYPES)
+        kwargs = {"title": "분석할 음원 파일 선택", "filetypes": AUDIO_FILETYPES}
+        last_dir = (getattr(self, "_state", None) or {}).get("last_dir") or ""
+        if last_dir and os.path.isdir(last_dir):
+            kwargs["initialdir"] = last_dir
+        path = filedialog.askopenfilename(**kwargs)
         if path:
             self.set_file(path)
 
     def set_file(self, path: str):
-        """파일을 선택만 해두고, 분석은 [분석 시작] 버튼을 눌러야 실행."""
+        """파일을 선택만 해두고, 분석은 [분석 시작] 버튼을 눌러야 실행.
+
+        새 분석이 성공할 때까지 이전 분석 결과와 내보내기 기능은 유지한다.
+        """
         self.last_input = path
-        self._result_id = getattr(self, "_result_id", 0) + 1
         self.path_var.set(shorten_middle(path))
-        self.result.clear()
+        if getattr(self, "_state", None) is not None:
+            parent = os.path.dirname(os.path.abspath(path))
+            if parent:
+                self._state["last_dir"] = parent
+                self._save_state()
+        self._update_result_banner()
         self.refresh_buttons()
-        self.progress["value"] = 0
-        self.folder_btn.pack_forget()
-        self.status_var.set("파일 선택됨 — [▶ 분석 시작] 버튼을 누르세요")
+        if not self.result.get("segments"):
+            self.progress["value"] = 0
+            self.folder_btn.pack_forget()
+            self.status_var.set("파일 선택됨 — [▶ 분석 시작] 버튼을 누르세요")
+        else:
+            self.status_var.set("파일 선택됨 — [▶ 분석 시작]을 누르면 새 곡을 분석합니다 (이전 결과 유지 중)")
 
     def refresh_buttons(self):
         """버튼 상태는 현재 작업 상태 하나에서만 정한다."""
@@ -619,6 +1708,13 @@ class App:
         self.cancel_btn.config(state=state(self.running and not self._cancel.is_set()))
         for btn in (self.doc_btn, self.image_btn, self.midi_btn):
             btn.config(state=state(idle and self.result.get("segments")))
+        recent_combo = getattr(self, "recent_combo", None)
+        if recent_combo is not None:
+            recent_combo.config(state="readonly" if idle else "disabled")
+        clear_recent_btn = getattr(self, "clear_recent_btn", None)
+        if clear_recent_btn is not None:
+            has_recent = bool((getattr(self, "_state", None) or {}).get("recent_analyses"))
+            clear_recent_btn.config(state=state(idle and has_recent))
 
     def on_analyze(self):
         if self._update_installing or self.busy or not self.last_input:
@@ -628,15 +1724,25 @@ class App:
     def start(self, path: str):
         self.running = True
         self._cancel.clear()
-        self._result_id = getattr(self, "_result_id", 0) + 1
-        self.result.clear()
+        if self.result.get("segments"):
+            self._backup_result = (
+                dict(self.result),
+                getattr(self, "result_input", None) or self.last_input,
+                getattr(self, "_result_id", 0),
+                getattr(self, "_rendered_result_text", ""),
+            )
+        else:
+            self._backup_result = None
+        self._worker_result = {}
+        self._analyzing_input = path
+        self._analyzing_sevenths = bool(self.sevenths_var.get()) if getattr(self, "sevenths_var", None) is not None else True
         self.refresh_buttons()
         self.folder_btn.pack_forget()
         self.status_var.set("분석 시작… (곡 길이에 따라 수십 초 걸릴 수 있습니다)")
         self.clear()
         self.progress["value"] = 2
         threading.Thread(target=run_analysis,
-                         args=(path, self.q, self.result, self.sevenths_var.get(), self._cancel),
+                         args=(path, self.q, self._worker_result, self._analyzing_sevenths, self._cancel),
                          daemon=True).start()
 
     def cancel_analysis(self):
@@ -648,11 +1754,12 @@ class App:
     STAGE_RE = re.compile(r"\[(\d)/6\]\s*(.+)")
 
     def poll_queue(self):
+        self._poll_after_id = None
         try:
             self._drain_queues()
         finally:  # 처리 중 예외가 나도 화면 갱신이 멈추지 않게 한다
             if not self._closed:
-                self.root.after(100, self.poll_queue)
+                self._poll_after_id = self.root.after(100, self.poll_queue)
 
     def _drain_queues(self):
         try:
@@ -678,24 +1785,61 @@ class App:
                         self.status_var.set(f"진행 중 ({step}/6) — {m.group(2).strip()}")
 
     def finish(self):
+        worker = getattr(self, "_worker_result", None)
+        active = worker if worker is not None else self.result
+        self._worker_result = None
+        analyzed_path = getattr(self, "_analyzing_input", None) or self.last_input
+        analyzed_sevenths = getattr(self, "_analyzing_sevenths", True)
+        self._analyzing_input = None
+        backup = getattr(self, "_backup_result", None)
+        self._backup_result = None
+
         self.running = False
-        self.refresh_buttons()
-        self.progress["value"] = 100 if self.result.get("segments") else 0
-        if self.result.get("segments"):
+        if active.get("segments"):
+            self.result = active
+            self.result_input = analyzed_path
+            self._result_id = getattr(self, "_result_id", 0) + 1
+            if getattr(self, "text", None) is not None:
+                try:
+                    self._rendered_result_text = self.text.get("1.0", "end-1c")
+                except tk.TclError:
+                    self._rendered_result_text = ""
+            if analyzed_path:
+                self._record_recent_analysis(analyzed_path, self.result, analyzed_sevenths)
+            self._update_result_banner()
+            self.progress["value"] = 100
             self.status_var.set("완료 — 필요하면 내보내기 버튼으로 문서/이미지/MIDI를 저장하세요")
-        elif self.result.get("cancelled"):
-            self.status_var.set("분석을 중단했습니다 — 다시 하려면 [▶ 분석 시작]을 누르세요")
         else:
-            self.status_var.set("분석 실패 — [▶ 분석 시작]으로 다시 시도할 수 있습니다")
-            raw = self.result.get("error") or "코드 구간을 찾지 못했습니다."
-            cause, action = explain_failure(raw)
-            self.dialog("분석 실패", f"'{shorten_middle(os.path.basename(self.last_input), 40)}' 파일을 분석하지 못했습니다",
-                        f"예상 원인: {cause}\n\n해결 방법: {action}",
-                        [("다시 시도", self.on_analyze), ("다른 파일 선택", self.pick_file), ("닫기", None)],
-                        detail=raw)
+            if backup is not None:
+                self.result, self.result_input, self._result_id, self._rendered_result_text = backup
+                if getattr(self, "text", None) is not None and self._rendered_result_text:
+                    self.clear()
+                    self.append(self._rendered_result_text)
+                self._update_result_banner()
+                self.progress["value"] = 100
+            else:
+                self.result = active
+                self._update_result_banner()
+                self.progress["value"] = 0
+            suffix = " (이전 분석 결과를 유지했습니다)" if backup is not None else ""
+            if active.get("cancelled"):
+                self.status_var.set(f"분석을 중단했습니다 — 다시 하려면 [▶ 분석 시작]을 누르세요{suffix}")
+            else:
+                self.status_var.set(f"분석 실패 — [▶ 분석 시작]으로 다시 시도할 수 있습니다{suffix}")
+                raw = active.get("error") or "코드 구간을 찾지 못했습니다."
+                cause, action = explain_failure(raw)
+                failed_name = shorten_middle(os.path.basename(analyzed_path or ""), 40) or "선택한 파일"
+                self.dialog("분석 실패", f"'{failed_name}' 파일을 분석하지 못했습니다",
+                            f"예상 원인: {cause}\n\n해결 방법: {action}",
+                            [("다시 시도", self.on_analyze), ("다른 파일 선택", self.pick_file), ("닫기", None)],
+                            detail=raw)
+        self.refresh_buttons()
         self._show_pending_update()
 
     # --- 내보내기 (사용자가 버튼을 눌렀을 때만 파일 생성) ---
+
+    def _result_source(self):
+        return getattr(self, "result_input", None) or self.last_input
 
     def _ask_save_path(self, title, ext, filetypes, source_path=None, initial_path=None):
         """저장 위치를 물어본다. 기본값: 음원 폴더 / 음원이름_chords.<ext> (덮어쓰기는 OS 창이 확인)"""
@@ -703,9 +1847,12 @@ class App:
             initialdir = os.path.dirname(os.path.abspath(initial_path))
             initialfile = os.path.basename(initial_path)
         else:
-            src = source_path or self.last_input
+            src = source_path or self._result_source()
             base = os.path.splitext(os.path.basename(src))[0]
             initialdir = os.path.dirname(os.path.abspath(src))
+            if not os.path.isdir(initialdir):
+                fallback = (getattr(self, "_state", None) or {}).get("last_dir") or ""
+                initialdir = fallback if (fallback and os.path.isdir(fallback)) else str(pathlib.Path.home())
             initialfile = f"{base}_chords{ext}"
         return filedialog.asksaveasfilename(
             title=title,
@@ -720,15 +1867,17 @@ class App:
         if lines:
             snapshot_lines = list(lines)
             self._export("문서", ".txt", [("텍스트 파일", "*.txt")],
-                         lambda path: analyze.write_report(snapshot_lines, path))
+                         lambda path: analyze.write_report(snapshot_lines, path),
+                         source_path=self._result_source())
 
     def export_image(self):
         segments = self.result.get("segments")
         if segments:
             snapshot_segments = list(segments)
-            duration, source = self.result["duration"], self.last_input
+            duration, source = self.result["duration"], self._result_source()
             self._export("이미지", ".png", [("PNG 이미지", "*.png")],
-                         lambda path: analyze.save_visualization(snapshot_segments, duration, source, path))
+                         lambda path: analyze.save_visualization(snapshot_segments, duration, source, path),
+                         source_path=source)
 
     def export_midi(self):
         segments = self.result.get("segments")
@@ -742,14 +1891,16 @@ class App:
         snapshot_segments = list(segments)
         tempo = self.result.get("tempo", 0)
         self._export("MIDI", ".mid", [("MIDI 파일", "*.mid")],
-                     lambda path: analyze.save_midi(snapshot_segments, path, tempo_bpm=tempo))
+                     lambda path: analyze.save_midi(snapshot_segments, path, tempo_bpm=tempo),
+                     source_path=self._result_source())
 
     def _export(self, label, ext, filetypes, save, source_path=None, initial_path=None, snapshot=None):
         if self.busy or self._update_installing:
             return
         if snapshot is None:
             snapshot = {
-                "input": source_path if source_path is not None else self.last_input,
+                "input": source_path if source_path is not None else self._result_source(),
+                "selected_input": self.last_input,
                 "result_id": getattr(self, "_result_id", 0),
                 "had_segments": bool(self.result.get("segments")),
             }
@@ -779,8 +1930,10 @@ class App:
     def _retry_export(self, snapshot, label, ext, filetypes, save):
         """실패 시점의 곡·분석 결과와 현재 상태가 같을 때만 다시 저장한다."""
         current_id = getattr(self, "_result_id", 0)
+        expected_selected = snapshot.get("selected_input", snapshot["input"])
         same_song = (
-            self.last_input == snapshot["input"]
+            self._result_source() == snapshot["input"]
+            and self.last_input == expected_selected
             and current_id == snapshot["result_id"]
             and (not snapshot["had_segments"] or bool(self.result.get("segments")))
         )
@@ -834,18 +1987,106 @@ class App:
 
     # --- 업데이트 ---
 
-    def _start_update_check(self):
-        # 워커 스레드에서 Tk를 호출하지 않도록 큐로 전달한다. client를 넘기면 서명 요건도 미리 검사한다.
+    def _get_update_prefs(self) -> ssak_update.UpdateAlertPrefs:
+        prefs = getattr(self, "_update_prefs", None)
+        return prefs if isinstance(prefs, ssak_update.UpdateAlertPrefs) else ssak_update.UpdateAlertPrefs()
+
+    def _start_update_check(self, *, manual: bool = False):
+        # 워커 스레드에서 Tk를 호출하지 않도록 큐로 전달한다.
+        prefs = self._get_update_prefs()
+        if manual:
+            self.update_btn.config(state="disabled")
+            ssak_update.check_for_update(
+                APP_VERSION,
+                VERSION_INFO_URL,
+                lambda d: self._update_results.put({**d, "_manual": True}),
+                client=self._update_client,
+                prefs=prefs,
+                manual=True,
+            )
+            return
+
+        if not prefs.auto_check_enabled:
+            # 시작 시 자동 확인을 꺼도 기존 사용 중지(killswitch) 확인을 위해
+            # version.json에 한 번만 접속한다. 새 버전 알림·내려받기는 실행하지 않는다.
+            ssak_update.check_for_update(
+                APP_VERSION,
+                VERSION_INFO_URL,
+                lambda d: self._update_results.put({**d, "_manual": False, "_safety_only": True}),
+                client=None,
+                manual=True,
+            )
+            return
+
         self.update_btn.config(state="disabled")
-        ssak_update.check_for_update(APP_VERSION, VERSION_INFO_URL, self._update_results.put,
-                                     client=self._update_client)
+        worker = ssak_update.check_for_update(
+            APP_VERSION,
+            VERSION_INFO_URL,
+            lambda d: self._update_results.put({**d, "_manual": False}),
+            client=self._update_client,
+            prefs=prefs,
+            manual=False,
+        )
+        if worker is None:
+            self.update_btn.config(state="normal")
 
     def check_updates(self):
         if self._update_installing:
             return
         self._update_requested = True
         self.status_var.set("업데이트 확인 중…")
-        self._start_update_check()
+        self._start_update_check(manual=True)
+
+    def _snooze_updates(self):
+        prefs_path = getattr(self, "_update_prefs_path", None)
+        if prefs_path is not None:
+            try:
+                self._update_prefs = ssak_update.snooze_update_alerts(prefs_path, days=ssak_update.SNOOZE_DAYS)
+            except OSError:
+                self._update_prefs = ssak_update.UpdateAlertPrefs(
+                    auto_check_enabled=self._get_update_prefs().auto_check_enabled,
+                    snooze_until=time.time() + ssak_update.SNOOZE_DAYS * 86400.0,
+                    skipped_version=self._get_update_prefs().skipped_version,
+                )
+        else:
+            p = self._get_update_prefs()
+            self._update_prefs = ssak_update.UpdateAlertPrefs(
+                auto_check_enabled=p.auto_check_enabled,
+                snooze_until=time.time() + ssak_update.SNOOZE_DAYS * 86400.0,
+                skipped_version=p.skipped_version,
+            )
+        self._refresh_update_suppression_ui()
+        self.status_var.set("7일 동안 업데이트 알림을 표시하지 않습니다")
+
+    def _skip_update_version(self, version: str):
+        prefs_path = getattr(self, "_update_prefs_path", None)
+        if prefs_path is not None:
+            try:
+                self._update_prefs = ssak_update.skip_update_version(prefs_path, version)
+            except OSError:
+                p = self._get_update_prefs()
+                self._update_prefs = ssak_update.UpdateAlertPrefs(
+                    auto_check_enabled=p.auto_check_enabled,
+                    snooze_until=p.snooze_until,
+                    skipped_version=version,
+                )
+        else:
+            p = self._get_update_prefs()
+            self._update_prefs = ssak_update.UpdateAlertPrefs(
+                auto_check_enabled=p.auto_check_enabled,
+                snooze_until=p.snooze_until,
+                skipped_version=version,
+            )
+        self._refresh_update_suppression_ui()
+        self.status_var.set(f"v{version} 버전 업데이트 알림을 건너뜁니다")
+
+    def _snooze_and_cancel_update(self):
+        self._update_client.cancel()
+        self._snooze_updates()
+
+    def _skip_and_cancel_update(self, version: str):
+        self._update_client.cancel()
+        self._skip_update_version(version)
 
     def _show_pending_update(self):
         if self.busy or getattr(self, "_active_dialog", None) is not None:
@@ -856,13 +2097,27 @@ class App:
 
     def _on_update_result(self, d):
         kind = d.get("kind")
-        requested = self._update_requested
+        requested = bool(d.get("_manual", self._update_requested))
+        safety_only = bool(d.get("_safety_only", False))
+
+        if safety_only and kind != "killswitch":
+            return
+
         if kind == "install_started":
+            self._cleanup_resources()
             self._closed = True
             self.root.destroy()
             return
         if kind == "install_error":
             self._update_installing = False
+
+        prefs = self._get_update_prefs()
+        if kind in ("new_version", "manual_update", "force_update", "killswitch"):
+            if not ssak_update.should_show_update_alert(d, prefs, manual=requested):
+                self._update_requested = False
+                self.update_btn.config(state="normal")
+                return
+
         if (self.busy or getattr(self, "_active_dialog", None) is not None) and kind != "uptodate" and (kind != "error" or requested):
             self._pending_update = d
             return
@@ -870,40 +2125,74 @@ class App:
         self.update_btn.config(state="normal")
 
         if kind in ("new_version", "force_update"):
+            self._last_update_info = dict(d)
             started = self._update_client.begin(d.get("latest", ""), release_tag=d.get("release_tag") or None,
                                                 sha256=d.get("sha256") or None)
             if started:
                 self.update_btn.config(state="disabled")
                 self.status_var.set(f"{d.get('message', '')} 설치 파일을 확인하는 중…".strip())
         elif kind == "install_ready":
+            info = getattr(self, "_last_update_info", None) or {}
+            body_parts = []
+            if info.get("latest"):
+                body_parts.append(f"버전: {APP_VERSION} → {info['latest']}")
+            if info.get("release_notes"):
+                body_parts.append("달라진 점:\n" + str(info["release_notes"]))
+            body_parts.append(
+                "공식 배포 파일인지 확인을 마쳤습니다. 앱이 닫혔다가 새 버전으로 다시 열립니다.\n"
+                "최근 분석 결과와 설정은 자동으로 유지됩니다."
+            )
+            buttons = [("나중에", self._update_client.cancel)]
+            if info.get("latest") and not info.get("required"):
+                buttons.append(("7일 동안 안 보기", self._snooze_and_cancel_update))
+                buttons.append(("이 버전 건너뛰기", lambda v=str(info["latest"]): self._skip_and_cancel_update(v)))
+            buttons.append(("업데이트하고 다시 시작", self._install_update))
             self.dialog("업데이트 준비 완료", "새 버전으로 업데이트할까요?",
-                        "공식 배포 파일인지 확인을 마쳤습니다. 앱이 닫혔다가 새 버전으로 다시 열립니다.\n"
-                        "저장하지 않은 분석 결과는 남지 않습니다.",
-                        [("나중에", self._update_client.cancel), ("업데이트하고 다시 시작", self._install_update)],
+                        "\n\n".join(body_parts),
+                        buttons,
                         on_close=self._update_client.cancel)
         elif kind == "manual_update":
             latest = d.get("latest")
             heading = f"새 버전(v{latest})이 있습니다" if latest else "새 버전 확인이 필요합니다"
-            self._manual_dialog("새 버전 안내", heading, d)
+            self._manual_dialog("새 버전 안내", heading, d, manual=requested)
         elif kind == "killswitch":
-            self._manual_dialog("사용 중지 안내", "이 버전은 사용을 멈춰 주세요", d)
+            self._manual_dialog("사용 중지 안내", "이 버전은 사용을 멈춰 주세요", d, manual=requested)
         elif kind == "install_error":
             self._manual_dialog("업데이트 보류", "업데이트를 설치하지 못했습니다", d,
-                                note="현재 앱은 계속 사용할 수 있습니다.", retry=True)
+                                note="현재 앱은 계속 사용할 수 있습니다.", retry=True, manual=requested)
         elif kind == "error" and requested:  # 시작할 때의 연결 실패는 조용히 넘어간다 (오프라인 사용)
             self._manual_dialog("업데이트 확인 실패", "업데이트를 확인하지 못했습니다", d,
-                                note="현재 앱은 계속 사용할 수 있습니다.", retry=True)
+                                note="현재 앱은 계속 사용할 수 있습니다.", retry=True, manual=requested)
         elif kind == "uptodate" and requested:
             self.status_var.set(f"최신 버전입니다 (v{APP_VERSION})")
 
-    def _manual_dialog(self, title, heading, d, note="", retry=False):
-        """원인 안내 + 공식 릴리스 페이지 버튼. 허용 목록에 없는 주소면 버튼을 숨긴다."""
+    def _manual_dialog(self, title, heading, d, note="", retry=False, manual=False):
+        """원인 안내 + 공식 릴리스 페이지 + 알림 보류/건너뛰기 버튼. 허용 목록에 없는 주소면 링크 버튼을 숨긴다."""
         self.status_var.set(heading)
         parts = [d.get("message") or "자동으로 업데이트할 수 없습니다."]
         if d.get("required"):
             parts.insert(0, "지금 쓰는 버전은 지원이 종료되었습니다.")
-        if d.get("kind") == "manual_update" and d.get("release_notes"):
-            parts.append("달라진 점: " + d["release_notes"])
+        latest = d.get("latest")
+        if latest:
+            ver_line = f"버전: {APP_VERSION} → {latest}"
+            tag = d.get("release_tag")
+            if tag:
+                ver_line += f" ({tag})"
+            parts.append(ver_line)
+        if d.get("kind") in ("manual_update", "new_version") and d.get("release_notes"):
+            parts.append("달라진 점:\n" + d["release_notes"])
+        if manual and d.get("kind") in ("manual_update", "new_version") and not d.get("required"):
+            prefs = self._get_update_prefs()
+            hints = []
+            if prefs.is_snoozed():
+                rem_days = max(1, math.ceil((prefs.snooze_until - time.time()) / 86400.0))
+                hints.append(f"※ 현재 7일 알림 보류 중입니다 (약 {rem_days}일 남음).")
+            if prefs.skipped_version and latest and prefs.skipped_version == str(latest).lstrip("vV"):
+                hints.append(f"※ 이 버전({latest})은 건너뛰기로 설정되어 있습니다.")
+            if not prefs.auto_check_enabled:
+                hints.append("※ 시작 시 자동 업데이트 확인이 꺼져 있습니다.")
+            if hints:
+                parts.append("\n".join(hints))
         if note:
             parts.append(note)
         buttons = []
@@ -912,6 +2201,9 @@ class App:
             buttons.append(("공식 릴리스 페이지 열기", lambda u=url: self.visit(u)))
         if retry:
             buttons.append(("다시 시도", self.check_updates))
+        if d.get("kind") in ("manual_update", "new_version") and not d.get("required") and latest:
+            buttons.append(("7일 동안 안 보기", self._snooze_updates))
+            buttons.append(("이 버전 건너뛰기", lambda v=str(latest): self._skip_update_version(v)))
         buttons.append(("닫기", None))
         self.dialog(title, heading, "\n\n".join(parts), buttons)
 
@@ -931,13 +2223,16 @@ def main():
             windll.shcore.SetProcessDpiAwareness(1)  # 고해상도 화면에서 흐릿함 방지
         except (AttributeError, OSError):
             pass
+    config_dir = default_config_dir()
+    cli_file = sys.argv[1] if len(sys.argv) == 2 and os.path.isfile(sys.argv[1]) else None
     instance = SingleInstance()
     root = tk.Tk()
     if not instance.acquire():
         root.withdraw()
-        messagebox.showinfo("이미 실행 중입니다",
-                            "음원 코드/조성 분석기가 이미 열려 있습니다.\n\n"
-                            "작업 표시줄에서 열려 있는 창을 선택한 뒤 [음원 파일 열기]로 파일을 불러와 주세요.")
+        if not send_to_running_instance(config_dir, cli_file):
+            messagebox.showinfo("이미 실행 중입니다",
+                                "음원 코드/조성 분석기가 이미 열려 있습니다.\n\n"
+                                "작업 표시줄에서 열려 있는 창을 선택한 뒤 [음원 파일 열기]로 파일을 불러와 주세요.")
         root.destroy()
         return
     icon_root = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
@@ -947,7 +2242,7 @@ def main():
     else:
         root._brand_icon = tk.PhotoImage(file=os.path.join(icon_dir, "app.png"))
         root.iconphoto(True, root._brand_icon)
-    App(root)
+    App(root, config_dir=config_dir, startup_file=cli_file)
     try:
         root.mainloop()
     finally:
