@@ -207,6 +207,7 @@ class PackageTest(unittest.TestCase):
             self.assertTrue((ROOT / "assets" / "ui" / f"{icon}.png").is_file(), icon)
 
     def test_names(self):
+        self.assertEqual(ui_kit.APP_NAME, "싹싹곡분석")
         info = (ROOT / "version_info.txt").read_text(encoding="utf-8")
         self.assertIn(f"'FileDescription','{ui_kit.APP_NAME}'", info)
         # 이미 나간 판의 업데이트 검사가 이 글자를 그대로 비교한다

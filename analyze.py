@@ -1062,7 +1062,7 @@ def _run_and_pause(input_path: str):
 def interactive_main():
     """더블클릭(인자 없이 실행): 파일 경로를 물어본 뒤 분석."""
     print("=" * 60)
-    print("  음원 코드/조성 분석기")
+    print("  싹싹곡분석")
     print("=" * 60)
     print()
     print("분석할 mp3/wav 파일을 이 창으로 드래그 앤 드롭 한 뒤 Enter를 누르세요.")

@@ -1,4 +1,4 @@
-"""싹싹김치 음원 코드 냠냠의 겉모습: 색, 글꼴, 그림, 공통 부품.
+"""싹싹곡분석의 겉모습: 색, 글꼴, 그림, 공통 부품.
 
 색을 바꿀 때는 아래 LIGHT 와 DARK 의 값만 고친다. 바탕은 흰색과 옅은 중간색이고,
 분홍(point)은 지금 누를 단추, 고른 것, 켜진 것, 진행 표시, 초점선에만 쓴다.
@@ -17,7 +17,7 @@ from tkinter import ttk
 
 from PIL import IcoImagePlugin, Image, ImageDraw, PngImagePlugin  # noqa: F401  ICO·PNG 을 다루는 부분을 미리 불러 둔다
 
-APP_NAME = "싹싹김치 음원 코드 냠냠"
+APP_NAME = "싹싹곡분석"
 APP_USER_MODEL_ID = "SsakKimchi.ChordAnalyzer"  # 작업 표시줄이 창과 실행 파일을 한 앱으로 묶는 이름
 FALLBACK_SANS = "Apple SD Gothic Neo" if sys.platform == "darwin" else "Malgun Gothic"
 

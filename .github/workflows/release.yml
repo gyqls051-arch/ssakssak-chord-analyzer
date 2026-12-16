@@ -85,7 +85,7 @@ jobs:
           $ver = $env:APP_VERSION
           gh release create "${{ github.ref_name }}" `
             --repo ${{ github.repository }} `
-            --title "싹싹김치 음원 코드 냠냠 v$ver" `
+            --title "싹싹곡분석 v$ver" `
             --generate-notes `
             "dist/SsakSsakChordAnalyzer.exe" `
             "dist/SHA256SUMS.txt" `
