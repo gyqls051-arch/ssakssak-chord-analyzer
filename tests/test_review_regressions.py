@@ -114,6 +114,47 @@ class HistoryStorageTest(TempAppTest):
             self.assertEqual(gui.load_recent_analyses(path), kept)
         self.assertEqual(kept, entries[:len(kept)])
 
+    def test_oversized_song_is_skipped_without_erasing_existing_history(self):
+        path = self.dir / "recent.json"
+        huge = gui.build_recent_entry("C:/huge.wav", dense_result("x", 4000), True)
+        small_entries = [gui.build_recent_entry(f"C:/small{i}.wav", _sample_result("x"), True) for i in range(3)]
+        with mock.patch.object(gui, "_MAX_RECENT_BYTES", 20_000):
+            kept = gui.save_recent_analyses(path, [huge, *small_entries])
+            self.assertEqual(kept, small_entries)
+            self.assertLessEqual(path.stat().st_size, 20_000)
+            self.assertEqual(gui.load_recent_analyses(path), small_entries)
+
+    def test_large_history_write_does_not_block_ui_thread(self):
+        app, _ = self.open_app()
+        original_save = gui.save_recent_analyses
+
+        def slow_save(path, entries):
+            time.sleep(0.4)
+            return original_save(path, entries)
+
+        with mock.patch.object(gui, "save_recent_analyses", side_effect=slow_save):
+            started = time.monotonic()
+            note = app._record_recent_analysis(
+                str(self.dir / "long.wav"), dense_result("long.wav", 20_000), True
+            )
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 0.2, f"history save blocked for {elapsed:.3f}s")
+            self.assertEqual(note, "")
+
+            recent_path = self.cfg / "recent.json"
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                app._drain_queues()
+                if recent_path.exists():
+                    break
+                time.sleep(0.01)
+            self.assertTrue(recent_path.exists())
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and gui.load_recent_analyses(recent_path) != app._recent:
+                app._drain_queues()
+                time.sleep(0.01)
+            self.assertEqual(gui.load_recent_analyses(recent_path), app._recent)
+
     def test_unpaired_surrogate_file_name_roundtrips(self):
         path = self.dir / "recent.json"
         entry = gui.build_recent_entry("C:/\ud800곡.wav", _sample_result("x"), True)
@@ -157,6 +198,22 @@ class SaveFailureTest(TempAppTest):
             app.status_var.set("")
             action()
             self.assertIn("못했습니다", app.status_var.get())
+
+    def test_last_folder_save_failure_is_reported_when_picking_file(self):
+        app, _ = self.open_app()
+        self.assertTrue(app._save_state())
+        self.lock_config()
+        app.status_var.set("")
+        app.set_file(str(self.song("new-folder.wav")))
+        self.assertIn("마지막 폴더", app.status_var.get())
+
+    def test_window_state_save_failure_is_reported_during_cleanup(self):
+        app, _ = self.open_app()
+        self.assertTrue(app._save_state())
+        self.lock_config()
+        app.status_var.set("")
+        app._cleanup_resources()
+        self.assertIn("창 크기와 앱 설정", app.status_var.get())
 
     def test_unsaved_analysis_is_reported(self):
         app, _ = self.open_app()
