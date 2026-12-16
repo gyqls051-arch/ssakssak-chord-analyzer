@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - 'v*'
+    branches:
+      - 'release/**'
 
 permissions:
   contents: write
@@ -26,9 +28,10 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: '3.13.6'  # requirements-release.txt, 고지와 같아야 한다
 
       - name: Verify tag matches APP_VERSION
+        if: startsWith(github.ref, 'refs/tags/')
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}" -replace '^v',''
@@ -41,7 +44,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt pyinstaller==6.21.0
+          pip install -r requirements.txt -c requirements-release.txt pyinstaller==6.21.0
 
       - name: Run tests
         shell: pwsh
@@ -52,7 +55,7 @@ jobs:
 
       - name: Collect third-party licenses
         shell: pwsh
-        run: python scripts/collect_licenses.py --output dist/THIRD_PARTY_LICENSES_FULL.txt --extra assets/brand/LUCIDE-LICENSE.txt --extra fonts/LICENSE
+        run: python scripts/collect_licenses.py --output dist/THIRD_PARTY_LICENSES_FULL.txt --extra assets/brand/LUCIDE-LICENSE.txt --extra fonts/LICENSE --extra licenses/PYTHON-WINDOWS.txt --extra licenses/PYTHON-INCORPORATED.txt --extra licenses/AUDIO-LIBRARIES.txt
 
       - name: Build exe
         run: |
@@ -65,7 +68,13 @@ jobs:
           SSAK_SIGN_PFX: ${{ secrets.SSAK_SIGN_PFX }}
           SSAK_SIGN_PASSWORD: ${{ secrets.SSAK_SIGN_PASSWORD }}
         shell: pwsh
-        run: ./tools/sign_release.ps1 -Artifact "dist/SsakSsakChordAnalyzer.exe" -Product "SsakSsak Chord Analyzer" -Version $env:APP_VERSION
+        run: |
+          if (-not ($env:SSAK_SIGN_THUMBPRINT + $env:SSAK_SIGN_TIMESTAMP + $env:SSAK_SIGN_PFX + $env:SSAK_SIGN_PASSWORD).Trim()) {
+            Write-Output "::warning::Code-signing is not configured; building an unsigned manual-update release."
+          } else {
+            $info = (Select-String -Path version.py -Pattern 'APP_VERSION = "([^"]+)"').Matches.Groups[1].Value
+            ./tools/sign_release.ps1 -Artifact "dist/SsakSsakChordAnalyzer.exe" -Product "SsakSsak Chord Analyzer" -Version $info
+          }
 
       # 서명이 파일 내용을 바꾸므로 해시는 반드시 서명 뒤에 만든다
       - name: Write SHA256SUMS
@@ -77,7 +86,19 @@ jobs:
           }
           [IO.File]::WriteAllText("$PWD/dist/SHA256SUMS.txt", ($lines -join "`n") + "`n")
 
+      - name: Upload build for inspection
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: chord-build
+          path: |
+            dist/SsakSsakChordAnalyzer.exe
+            dist/THIRD_PARTY_LICENSES_FULL.txt
+          retention-days: 3
+
+      # 초안까지만 만든다. LGPL 소스 묶음을 더하고 확인한 뒤 사람이 공개한다.
       - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
@@ -86,7 +107,8 @@ jobs:
           gh release create "${{ github.ref_name }}" `
             --repo ${{ github.repository }} `
             --title "싹싹곡분석 v$ver" `
-            --generate-notes `
+            --notes-file RELEASE_NOTES.md `
+            --draft `
             "dist/SsakSsakChordAnalyzer.exe" `
             "dist/SHA256SUMS.txt" `
             "LICENSE" `
@@ -94,21 +116,3 @@ jobs:
             "dist/THIRD_PARTY_LICENSES_FULL.txt" `
             "README.md"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Bump version.json for auto-update
-        shell: pwsh
-        run: |
-          $ver = $env:APP_VERSION
-          $j = Get-Content version.json -Raw | ConvertFrom-Json
-          $j.latest_version = $ver
-          $j | ConvertTo-Json -Depth 5 | Set-Content version.json -Encoding utf8
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add version.json
-          git diff --cached --quiet
-          if ($LASTEXITCODE -ne 0) {
-            git commit -m "chore: bump version.json to $ver [skip ci]"
-            git push origin HEAD:main
-          } else {
-            echo "version.json already at $ver — nothing to commit"
-          }
