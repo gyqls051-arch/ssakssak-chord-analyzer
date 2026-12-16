@@ -674,6 +674,67 @@ class PackagingTest(unittest.TestCase):
                 for needle in needles:
                     self.assertNotIn(needle, text, rel)
 
+    def test_win32_drop_target_never_calls_tk_inside_wndproc(self):
+        """WM_DROPFILES 콜백 안에서 root.after()를 부르면 CPython 3.13/Tkinter에서 GIL 오류로 즉시 종료된다."""
+        src = read("gui.py")
+        wndproc_block = src.split("def _wndproc(", 1)[1].split("cb = WNDPROC(", 1)[0]
+        self.assertNotIn("_root.after", wndproc_block)
+        self.assertIn("_enqueue_drop", wndproc_block)
+
+        received = []
+        root = mock.Mock()
+        root.after.return_value = "timer-1"
+        target = gui._Win32DropTarget(root, received.append)
+        target._installed = True
+        target._enqueue_drop(["C:/music/테스트 곡.wav"])
+        # 큐에 넣는 동안에는 Tcl/Tk API를 부르지 않는다.
+        root.after.assert_not_called()
+        target._poll_pending()
+        self.assertEqual(received, [["C:/music/테스트 곡.wav"]])
+        root.after.assert_called_once_with(target.POLL_MS, target._poll_pending)
+        target.uninstall()
+        root.after_cancel.assert_called_once_with("timer-1")
+        self.assertFalse(target._installed)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows 전용 WM_DROPFILES mainloop 회귀 시험")
+    def test_win32_drop_during_real_mainloop_does_not_abort(self):
+        """실제 Tk mainloop(GIL 해제 상태) 중 PostMessageW(WM_DROPFILES)가 와도 종료되지 않고 전달된다."""
+        import subprocess
+        probe = (
+            "import ctypes, ctypes.wintypes as wt, struct, sys, threading, time, tkinter as tk\n"
+            f"sys.path.insert(0, {str(ROOT)!r})\n"
+            "import gui\n"
+            "root = tk.Tk()\n"
+            "root.withdraw()\n"
+            "got = []\n"
+            "def on_drop(paths):\n"
+            "    got.extend(paths)\n"
+            "    root.after(10, root.destroy)\n"
+            "dt = gui._Win32DropTarget(root, on_drop)\n"
+            "assert dt.install()\n"
+            "hwnd = dt._hwnd\n"
+            "def post_drop():\n"
+            "    time.sleep(0.12)\n"
+            "    u32 = ctypes.WinDLL('user32', use_last_error=True)\n"
+            "    k32 = ctypes.WinDLL('kernel32', use_last_error=True)\n"
+            "    u32.PostMessageW.argtypes = [wt.HWND, wt.UINT, ctypes.c_size_t, ctypes.c_ssize_t]\n"
+            "    k32.GlobalAlloc.argtypes = [wt.UINT, ctypes.c_size_t]; k32.GlobalAlloc.restype = ctypes.c_void_p\n"
+            "    k32.GlobalLock.argtypes = [ctypes.c_void_p]; k32.GlobalLock.restype = ctypes.c_void_p\n"
+            "    k32.GlobalUnlock.argtypes = [ctypes.c_void_p]\n"
+            "    payload = struct.pack('<IiiII', 20, 0, 0, 0, 1) + ('C:/drop_test.wav\\0\\0').encode('utf-16-le')\n"
+            "    hmem = k32.GlobalAlloc(0x0042, len(payload))\n"
+            "    ctypes.memmove(k32.GlobalLock(hmem), payload, len(payload))\n"
+            "    k32.GlobalUnlock(hmem)\n"
+            "    u32.PostMessageW(hwnd, gui._Win32DropTarget.WM_DROPFILES, hmem, 0)\n"
+            "threading.Thread(target=post_drop, daemon=True).start()\n"
+            "root.after(4000, root.destroy)\n"
+            "root.mainloop()\n"
+            "dt.uninstall()\n"
+            "assert got == ['C:/drop_test.wav'], f'got={got!r}'\n"
+        )
+        proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, f"rc={proc.returncode} stderr={proc.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

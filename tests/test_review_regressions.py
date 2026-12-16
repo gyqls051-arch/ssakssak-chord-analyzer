@@ -401,7 +401,10 @@ class FileHandoffTest(TempAppTest):
         ctypes.memmove(kernel32.GlobalLock(hmem), payload, len(payload))
         kernel32.GlobalUnlock(hmem)
         user32.SendMessageW(app._drop_target._hwnd, gui._Win32DropTarget.WM_DROPFILES, hmem, 0)
-        app.root.update()
+        deadline = time.monotonic() + 0.5
+        while app.last_input != str(files[1]) and time.monotonic() < deadline:
+            app.root.update()
+            time.sleep(0.01)
         self.check_explained(app, files)
 
 
