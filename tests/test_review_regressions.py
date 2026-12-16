@@ -330,7 +330,7 @@ class FileHandoffTest(TempAppTest):
                 mock.patch.object(gui.SingleInstance, "acquire", return_value=False), \
                 mock.patch.object(gui.tk, "Tk"), \
                 mock.patch.object(gui.os.path, "isfile", return_value=True), \
-                mock.patch.object(gui.messagebox, "showinfo") as notice:
+                mock.patch.object(gui.ui_kit, "show_notice") as notice:
             gui.main()
             app._drain_queues()
         notice.assert_not_called()
@@ -345,7 +345,7 @@ class FileHandoffTest(TempAppTest):
                 mock.patch.object(gui, "default_config_dir", return_value=self.cfg), \
                 mock.patch.object(gui.SingleInstance, "acquire", return_value=False), \
                 mock.patch.object(gui.tk, "Tk"), \
-                mock.patch.object(gui.messagebox, "showinfo"):
+                mock.patch.object(gui.ui_kit, "show_notice"):
             gui.main()
         app._drain_queues()
         self.check_explained(app, files)

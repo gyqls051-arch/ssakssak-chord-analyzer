@@ -692,7 +692,7 @@ class DragDropAndIpcTest(unittest.TestCase):
                     mock.patch.object(gui.SingleInstance, "acquire", return_value=False), \
                     mock.patch.object(gui, "send_to_running_instance", return_value=True) as send_fn, \
                     mock.patch.object(gui.tk, "Tk") as tk_root, \
-                    mock.patch.object(gui.messagebox, "showinfo") as notice, \
+                    mock.patch.object(gui.ui_kit, "show_notice") as notice, \
                     mock.patch.object(gui, "App") as app_cls:
                 gui.main()
             send_fn.assert_called_once()

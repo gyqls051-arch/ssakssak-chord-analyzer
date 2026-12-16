@@ -7,5 +7,6 @@ numpy>=1.26,<2.5
 scipy>=1.13,<1.19
 soundfile>=0.12.1,<0.15
 matplotlib>=3.8,<3.12
+pillow>=11,<14
 audioread>=3.0.1,<4
 midiutil>=1.2.1,<2

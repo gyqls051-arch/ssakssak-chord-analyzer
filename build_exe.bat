@@ -17,8 +17,8 @@ echo [3/4] Running tests...
 .build_venv\Scripts\python.exe -m unittest discover -s tests || goto :error
 
 echo [4/4] Collecting licenses and building GUI exe...
-.build_venv\Scripts\python.exe scripts\collect_licenses.py --output dist\THIRD_PARTY_LICENSES_FULL.txt --extra assets\brand\LUCIDE-LICENSE.txt || goto :error
-.build_venv\Scripts\python.exe -m PyInstaller --noconfirm --onefile --windowed --version-file version_info.txt --icon "assets/brand/app.ico" --add-data "assets/brand;assets/brand" --add-data "dist/THIRD_PARTY_LICENSES_FULL.txt;." --name "SsakSsakChordAnalyzer" ^
+.build_venv\Scripts\python.exe scripts\collect_licenses.py --output dist\THIRD_PARTY_LICENSES_FULL.txt --extra assets\brand\LUCIDE-LICENSE.txt --extra fonts\LICENSE || goto :error
+.build_venv\Scripts\python.exe -m PyInstaller --noconfirm --onefile --windowed --version-file version_info.txt --icon "assets/brand/app.ico" --add-data "assets/brand;assets/brand" --add-data "assets/ui;assets/ui" --add-data "fonts;fonts" --add-data "dist/THIRD_PARTY_LICENSES_FULL.txt;." --name "SsakSsakChordAnalyzer" ^
   --collect-all librosa --collect-all soundfile --collect-all audioread ^
   --hidden-import matplotlib.backends.backend_agg gui.py || goto :error
 

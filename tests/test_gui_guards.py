@@ -94,7 +94,7 @@ class SingleInstanceTest(unittest.TestCase):
     def test_main_shows_notice_and_never_builds_app(self):
         with mock.patch.object(gui.SingleInstance, "acquire", return_value=False), \
                 mock.patch.object(gui.tk, "Tk") as tk_root, \
-                mock.patch.object(gui.messagebox, "showinfo") as notice, \
+                mock.patch.object(gui.ui_kit, "show_notice") as notice, \
                 mock.patch.object(gui, "App") as app:
             gui.main()
         app.assert_not_called()
@@ -617,8 +617,9 @@ class PackagingTest(unittest.TestCase):
 
     def test_requirements_cover_imports_and_notices(self):
         names = {re.match(r"[\w-]+", x)[0] for x in self.requirements()}
-        imports = set(re.findall(r"^\s*(?:import|from) (\w+)", read("analyze.py") + read("gui.py"), re.M))
-        local = {"analyze", "ssak_update", "ssak_installer", "version"}
+        imports = set(re.findall(r"^\s*(?:import|from) (\w+)", read("analyze.py") + read("gui.py") + read("ui_kit.py"), re.M))
+        imports = {{"PIL": "pillow"}.get(name, name) for name in imports}
+        local = {"analyze", "ssak_update", "ssak_installer", "ui_kit", "version"}
         self.assertLessEqual(imports - set(sys.stdlib_module_names) - local, names)
         notices = read("THIRD_PARTY_LICENSES.md")
         for name in names:
