@@ -5,5 +5,6 @@
   "killswitch_message": "",
   "download_url": "https://github.com/gyqls051-arch/ssakssak-chord-analyzer/releases/latest",
   "release_notes": "설정 창과 분석 실패 창에 문제 보내기 단추 추가",
-  "release_tag": "v1.0.3"
+  "release_tag": "v1.0.3",
+  "sha256": "8167e75041c281a66622cf14ade412c735cc4e62673c262c757a34e5e80795fc"
 }
