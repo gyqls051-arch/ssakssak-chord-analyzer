@@ -314,7 +314,8 @@ class InstallerTest(unittest.TestCase):
         self.assertIn("#error dist\\{#MyDistDir}\\keep-list.txt", text)  # 목록이 없으면 설치 파일을 만들지 않는다
 
     def test_installer_waits_for_the_single_instance_lock_the_app_really_uses(self):
-        mutex = shared_defines()["MyAppMutex"]
+        mutex = prod_defines()["MyAppMutex"]
+        self.assertEqual(test_defines()["MyAppMutex"], mutex + ".Test")  # 시험 설치는 오너의 실제 앱을 기다리지 않는다
         self.assertEqual(shared_defines()["MyDistDir"], "SsakSsakChordAnalyzer")
         self.assertEqual(mutex, "Local\\" + import_gui().SingleInstance.DEFAULT_NAME)
         code = common_text()
