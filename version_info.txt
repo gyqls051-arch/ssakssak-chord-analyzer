@@ -1,5 +1,5 @@
 # 탐색기와 작업 관리자에 보이는 이름은 FileDescription 이다.
-# ProductName 은 한글 표시 이름과 같게 두고, 앱 안 업데이트 검사(ssak_installer.py)·서명 검증(tools/sign_release.ps1)의 제품 값과 똑같이 맞춘다.
+# ProductName 은 한글 표시 이름과 같게 두고, 앱 안 업데이트 검사(update_product.py)·서명 검증(tools/sign_release.ps1)의 제품 값과 똑같이 맞춘다.
 VSVersionInfo(
  ffi=FixedFileInfo(filevers=(1, 0, 3, 0),prodvers=(1, 0, 3, 0),mask=0x3f,flags=0,OS=0x40004,fileType=0x1,subtype=0,date=(0,0)),
  kids=[StringFileInfo([StringTable('041204B0',[
