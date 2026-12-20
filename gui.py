@@ -2539,7 +2539,7 @@ class App:
             return False
         self._player = player
         self.refresh_buttons()
-        self.cards.set_current(player.current_index())
+        self.cards.set_current(index if 0 <= index < len(segments) else 0)
         self._update_listen_button(True)
         self.status_var.set("코드 듣는 중 — 카드를 누르면 그 코드부터 들어요")
         self._schedule_listen_tick()
@@ -2591,6 +2591,21 @@ class App:
         player = getattr(self, "_player", None)
         if player is None:
             return
+        error = player.error
+        if error is not None:
+            self._player = None
+            cards = getattr(self, "cards", None)
+            if cards is not None:
+                try:
+                    cards.set_current(None)
+                except tk.TclError:
+                    pass
+            self._update_listen_button(False)
+            message = str(error) or chord_player.DEVICE_ERROR
+            self.status_var.set(message)
+            self.refresh_buttons()
+            self.dialog("코드 듣기", "소리를 낼 수 없습니다", message, [("확인", None)])
+            return
         if not player.is_playing():
             self._player = None
             cards = getattr(self, "cards", None)
@@ -2605,7 +2620,7 @@ class App:
             return
         index = player.current_index()
         cards = getattr(self, "cards", None)
-        if cards is not None and cards.current != index:
+        if cards is not None and index is not None and cards.current != index:
             cards.set_current(index)
         self._schedule_listen_tick()
 

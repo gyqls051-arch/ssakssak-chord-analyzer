@@ -147,7 +147,7 @@ class ChordPlayerTest(unittest.TestCase):
         player.stop()
         self.assertFalse(player.is_playing())
         self.assertIsNone(player.current_index())
-        self.assertTrue(out.closed)
+        self.assertTrue(wait_until(lambda: out.closed))
         names = out.names()
         self.assertGreater(names.index("note_off"), names.index("note_on"))
         self.assertLess(names.index("note_off"), names.index("close"))
@@ -167,11 +167,12 @@ class ChordPlayerTest(unittest.TestCase):
     def test_device_unavailable_reports_friendly_message(self):
         out = FakeOutput(open_error=chord_player.MidiUnavailable(chord_player.DEVICE_ERROR))
         player, _ = self.make([("C", 0.0, 1.0)], output=out)
-        with self.assertRaises(chord_player.MidiUnavailable) as ctx:
-            player.play(0)
-        self.assertEqual(str(ctx.exception), "이 PC에서 소리를 낼 수 없어요. 미디로 저장해서 들어 보세요")
+        self.assertTrue(player.play(0))
+        self.assertTrue(wait_until(lambda: player.error is not None))
+        self.assertEqual(str(player.error), "이 PC에서 소리를 낼 수 없어요. 미디로 저장해서 들어 보세요")
         self.assertFalse(player.is_playing())
         self.assertIsNone(player.current_index())
+        self.assertTrue(wait_until(lambda: out.closed))
 
     def test_save_midi_uses_electric_piano_and_keeps_notes_and_times(self):
         code = r"""
@@ -210,16 +211,157 @@ print(json.dumps({'ok': ok, 'calls': calls}))
 
     def test_volume_is_channel_only_and_clamped(self):
         out = FakeOutput()
-        player, _ = self.make([("C", 0.0, 0.2)], output=out, volume=150)
+        player = chord_player.ChordPlayer([("C", 0.0, 10.0)], volume=150, output_factory=lambda: out,
+                                          notes_fn=notes_for)
         self.assertEqual(player.volume, 100)
         player.play(0)
         self.assertTrue(wait_until(lambda: "note_on" in out.names()))
         self.assertIn((7, 127), [args for _, name, args in out.calls if name == "control_change"])
         player.set_volume(-5)
         self.assertEqual(player.volume, 0)
-        self.assertIn((7, 0), [args for _, name, args in out.calls if name == "control_change"])
+        self.assertTrue(wait_until(lambda: any(name == "control_change" and args == (7, 0)
+                                               for _, name, args in out.calls)))
         self.assertNotIn("set_volume", out.names())
         player.stop()
+        self.assertTrue(wait_until(lambda: out.closed))
+
+    def test_slow_open_does_not_block_play_or_stop(self):
+        class SlowOpen(FakeOutput):
+            def __init__(self):
+                super().__init__()
+                self.entered, self.gate = threading.Event(), threading.Event()
+
+            def open(self):
+                self.entered.set()
+                self.gate.wait(5)
+                super().open()
+
+        out = SlowOpen()
+        player, _ = self.make([("C", 0.0, 10.0)], output=out)
+        started = time.monotonic()
+        self.assertTrue(player.play(0))
+        self.assertLess(time.monotonic() - started, 0.3)
+        self.assertTrue(out.entered.wait(2))
+        started = time.monotonic()
+        player.stop()
+        self.assertLess(time.monotonic() - started, 0.3)
+        out.gate.set()
+        self.assertTrue(wait_until(lambda: out.closed))
+        self.assertNotIn("note_on", out.names())
+        self.assertNotIn("program_change", out.names())
+        self.assertFalse(player.is_playing())
+
+    def test_slow_send_stop_returns_immediately_and_sends_no_next_note(self):
+        class SlowSend(FakeOutput):
+            def __init__(self):
+                super().__init__()
+                self.entered, self.gate = threading.Event(), threading.Event()
+
+            def note_on(self, note, velocity):
+                self.entered.set()
+                self.gate.wait(5)
+                super().note_on(note, velocity)
+
+        out = SlowSend()
+        player, _ = self.make([("C", 0.0, 10.0), ("Am", 10.0, 20.0)], output=out)
+        player.play(0)
+        self.assertTrue(out.entered.wait(2))
+        started = time.monotonic()
+        player.stop()
+        self.assertLess(time.monotonic() - started, 0.3)
+        out.gate.set()
+        self.assertTrue(wait_until(lambda: out.closed))
+        self.assertEqual([name for name in out.names() if name == "note_on"], ["note_on"])
+        self.assertIn("note_off", out.names())
+        self.assertEqual(out.names()[-1], "close")
+        self.assertFalse(player.is_playing())
+
+    def test_rapid_card_switch_closes_old_device_before_new_opens(self):
+        log, log_lock = [], threading.Lock()
+        outputs = []
+
+        class LogOutput(FakeOutput):
+            def __init__(self, label, block_note=False):
+                super().__init__()
+                self.label, self.block_note = label, block_note
+                self.entered, self.gate = threading.Event(), threading.Event()
+
+            def _record(self, name, *args):
+                with log_lock:
+                    log.append((self.label, name))
+                super()._record(name, *args)
+
+            def note_on(self, note, velocity):
+                if self.block_note:
+                    self.entered.set()
+                    self.gate.wait(5)
+                super().note_on(note, velocity)
+
+        def factory():
+            label = "old" if not outputs else "new"
+            out = LogOutput(label, block_note=(label == "old"))
+            outputs.append(out)
+            return out
+
+        player = chord_player.ChordPlayer([("C", 0.0, 10.0), ("Am", 10.0, 20.0)],
+                                          output_factory=factory, notes_fn=notes_for)
+        player.play(0)
+        self.assertTrue(outputs[0].entered.wait(2))
+        player.play(1)
+        time.sleep(0.05)
+        self.assertEqual(len(outputs), 1)  # 새 재생은 옛 장치가 닫힐 때까지 기다린다
+        outputs[0].gate.set()
+        self.assertTrue(wait_until(lambda: any(label == "new" and name == "note_on" for label, name in log)))
+        old_close = log.index(("old", "close"))
+        new_open = log.index(("new", "open"))
+        new_note = log.index(("new", "note_on"))
+        self.assertLess(old_close, new_open)
+        self.assertLess(new_open, new_note)
+        self.assertEqual(sum(1 for label, name in log if label == "old" and name == "note_on"), 1)
+        self.assertFalse(any(label == "old" and name == "note_on" for label, name in log[old_close:]))
+        player.stop()
+        self.assertTrue(wait_until(lambda: outputs[-1].closed))
+
+    def test_midi_out_close_retries_and_keeps_handle_until_success(self):
+        class FakeWinmm:
+            def __init__(self, results):
+                self.results = list(results)
+                self.close_calls = self.reset_calls = 0
+
+            def midiOutOpen(self, handle_ref, *args):
+                handle_ref._obj.value = 123
+                return 0
+
+            def midiOutReset(self, handle):
+                self.reset_calls += 1
+                return 0
+
+            def midiOutClose(self, handle):
+                self.close_calls += 1
+                return self.results.pop(0) if self.results else 7
+
+            def midiOutShortMsg(self, handle, message):
+                return 0
+
+        with mock.patch.object(chord_player.ctypes, "WinDLL", return_value=FakeWinmm([7, 7, 0])), \
+                mock.patch.object(chord_player.time, "sleep", lambda _s: None):
+            out = chord_player.MidiOut()
+            out.open()
+            self.assertTrue(out.close())
+            self.assertEqual(out._handle, None)
+        with mock.patch.object(chord_player.ctypes, "WinDLL", return_value=FakeWinmm([7, 7, 7])), \
+                mock.patch.object(chord_player.time, "sleep", lambda _s: None):
+            out = chord_player.MidiOut()
+            out.open()
+            fake = chord_player.ctypes.WinDLL.return_value
+            self.assertFalse(out.close())
+            self.assertEqual(fake.close_calls, chord_player.CLOSE_ATTEMPTS)
+            self.assertGreaterEqual(fake.reset_calls, chord_player.CLOSE_ATTEMPTS)
+            self.assertIsNotNone(out._handle)
+            fake.results = [0]
+            self.assertTrue(out.close())
+            self.assertEqual(fake.close_calls, chord_player.CLOSE_ATTEMPTS + 1)
+            self.assertIsNone(out._handle)
 
     def test_long_chord_restrikes_each_bar_when_tempo_known(self):
         clock = FakeClock()
@@ -287,6 +429,31 @@ class GuiListenTest(TempAppTest):
         app.root.update()
         return app
 
+    def pump(self, app, pred, timeout=3.0):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            app.root.update()
+            try:
+                app._drain_queues()
+            except Exception:
+                pass
+            if pred():
+                return True
+            time.sleep(0.01)
+        return pred()
+
+    def wait_output(self, count=1, note="program_change"):
+        return wait_until(lambda: len(self.outputs) >= count and note in self.outputs[count - 1].names())
+
+    def click_card(self, app, index):
+        cards = app.cards
+        w, h = cards.card
+        col, row = index % cards.columns, index // cards.columns
+        x = app.px(4) + col * (w + cards.gap) + w // 2
+        y = app.px(2) + row * (h + cards.gap) + h // 2 - int(cards.canvas.canvasy(0))
+        cards.canvas.event_generate("<Button-1>", x=x, y=y)
+        app.root.update()
+
     def test_button_toggles_and_card_click_starts_from_that_card(self):
         app = self.show()
         analyze_file(app, self.song("a.wav"))
@@ -294,8 +461,10 @@ class GuiListenTest(TempAppTest):
         self.assertTrue(app.listen_btn.winfo_ismapped())
         self.assertEqual(app.listen_btn.cget("text"), "코드 듣기")
         import re
+
         def image_name(btn):
             return re.search(r"pyimage\d+", str(btn.cget("image"))).group(0)
+
         self.assertEqual(image_name(app.analyze_btn), str(app._button_icon("retry", "Line.TButton")[0]))
         self.assertEqual(image_name(app.listen_btn), str(app._button_icon("play", "Soft.TButton")[0]))
         app.listen_btn.invoke()
@@ -306,33 +475,31 @@ class GuiListenTest(TempAppTest):
         self.assertEqual(image_name(app.listen_btn), str(app._button_icon("stop", "Soft.TButton")[0]))
         self.assertEqual(app.cards.current, 0)
         self.assertTrue(app.cards.canvas.find_withtag("current"))
-        self.assertEqual(self.outputs[-1].names().count("program_change"), 1)
-        cards = app.cards
+        self.assertTrue(self.wait_output(1))
+        self.assertEqual(self.outputs[0].names().count("program_change"), 1)
         idx = 2
-        w, h = cards.card
-        col, row = idx % cards.columns, idx // cards.columns
-        x = app.px(4) + col * (w + cards.gap) + w // 2
-        y = app.px(2) + row * (h + cards.gap) + h // 2 - int(cards.canvas.canvasy(0))
-        cards.canvas.event_generate("<Button-1>", x=x, y=y)
-        app.root.update()
-        self.assertEqual(cards.current, idx)
-        self.assertTrue(app._player.is_playing())
+        self.click_card(app, idx)
+        self.assertEqual(app.cards.current, idx)
+        self.assertTrue(app._player is not None and app._player.is_playing())
         self.assertEqual(app.listen_btn.cget("text"), "멈춤")
         self.assertEqual(image_name(app.listen_btn), str(app._button_icon("stop", "Soft.TButton")[0]))
+        self.assertTrue(self.wait_output(2))
+        self.assertTrue(wait_until(lambda: self.outputs[0].closed))
         app.listen_btn.invoke()
         app.root.update()
         self.assertIsNone(app._player)
         self.assertEqual(app.listen_btn.cget("text"), "코드 듣기")
-        self.assertIsNone(cards.current)
-        self.assertTrue(self.outputs[-1].closed)
+        self.assertIsNone(app.cards.current)
+        self.assertTrue(wait_until(lambda: self.outputs[1].closed))
         # 멈춘 상태에서 카드를 누르면 그 코드부터 바로 들리고 단추가 멈춤으로 바뀐다.
-        cards.canvas.event_generate("<Button-1>", x=x, y=y)
-        app.root.update()
-        self.assertEqual(cards.current, idx)
+        self.click_card(app, idx)
+        self.assertEqual(app.cards.current, idx)
         self.assertTrue(app._player is not None and app._player.is_playing())
         self.assertEqual(app.listen_btn.cget("text"), "멈춤")
+        self.assertTrue(self.wait_output(3))
         app.listen_btn.invoke()
         app.root.update()
+        self.assertTrue(wait_until(lambda: self.outputs[2].closed))
 
     def test_current_card_scrolls_into_view(self):
         app = self.show()
@@ -356,30 +523,33 @@ class GuiListenTest(TempAppTest):
         analyze_file(app, self.song("a.wav"))
         app.root.update()
         app.listen_btn.invoke()
-        out = self.outputs[-1]
+        self.assertTrue(self.wait_output(1))
+        out = self.outputs[0]
         self.assertTrue(app._player.is_playing())
         app.set_file(str(self.song("b.wav")))
         self.assertIsNone(app._player)
-        self.assertTrue(out.closed)
+        self.assertTrue(wait_until(lambda: out.closed))
 
         analyze_file(app, self.song("a.wav"))
         app.root.update()
         app.listen_btn.invoke()
-        out = self.outputs[-1]
+        self.assertTrue(self.wait_output(2))
+        out = self.outputs[1]
         self.assertTrue(app._player.is_playing())
         app._update.start = mock.Mock(return_value="")
         app._begin_update("9.9.9")
         self.assertIsNone(app._player)
-        self.assertTrue(out.closed)
+        self.assertTrue(wait_until(lambda: out.closed))
 
         analyze_file(app, self.song("a.wav"))
         app.root.update()
         app.listen_btn.invoke()
-        out = self.outputs[-1]
+        self.assertTrue(self.wait_output(3))
+        out = self.outputs[2]
         self.assertTrue(app._player.is_playing())
         app.start(str(self.song("c.wav")))
         self.assertIsNone(app._player)
-        self.assertTrue(out.closed)
+        self.assertTrue(wait_until(lambda: out.closed))
         deadline = time.monotonic() + 5
         while app.running and time.monotonic() < deadline:
             app._drain_queues()
@@ -388,10 +558,11 @@ class GuiListenTest(TempAppTest):
         analyze_file(app, self.song("a.wav"))
         app.root.update()
         app.listen_btn.invoke()
-        out = self.outputs[-1]
+        self.assertTrue(self.wait_output(4))
+        out = self.outputs[3]
         self.assertTrue(app._player.is_playing())
         app.quit()
-        self.assertTrue(out.closed)
+        self.assertTrue(wait_until(lambda: out.closed))
 
     def test_device_unavailable_shows_message_and_keeps_stopped(self):
         cp = self.cp
@@ -405,12 +576,64 @@ class GuiListenTest(TempAppTest):
         app.root.update()
         app.dialog = mock.Mock()
         app.listen_btn.invoke()
-        app.root.update()
+        self.assertTrue(self.pump(app, lambda: app._player is None and app.listen_btn.cget("text") == "코드 듣기"))
         self.assertIn(self.cp.DEVICE_ERROR, app.status_var.get())
         self.assertTrue(app.dialog.called)
         self.assertIn(self.cp.DEVICE_ERROR, str(app.dialog.call_args))
         self.assertIsNone(app._player)
         self.assertEqual(app.listen_btn.cget("text"), "코드 듣기")
+        self.assertIsNone(app.cards.current)
+
+    def test_card_switch_open_failure_returns_button_and_message(self):
+        cp = self.cp
+        app = self.show()
+        analyze_file(app, self.song("a.wav"))
+        app.root.update()
+        app.listen_btn.invoke()
+        self.assertTrue(self.wait_output(1))
+        old_out = self.outputs[0]
+        self.assertEqual(app.listen_btn.cget("text"), "멈춤")
+
+        class NoDevice(FakeOutput):
+            def open(self):
+                raise cp.MidiUnavailable(cp.DEVICE_ERROR)
+        cp.MidiOut = NoDevice
+        app.dialog = mock.Mock()
+        self.click_card(app, 2)
+        self.assertTrue(self.pump(app, lambda: app._player is None and app.listen_btn.cget("text") == "코드 듣기"))
+        self.assertIn(cp.DEVICE_ERROR, app.status_var.get())
+        self.assertTrue(app.dialog.called)
+        self.assertIn(cp.DEVICE_ERROR, str(app.dialog.call_args))
+        self.assertIsNone(app.cards.current)
+        self.assertTrue(wait_until(lambda: old_out.closed))
+
+    def test_slow_send_app_close_returns_quickly(self):
+        cp = self.cp
+        instances = []
+
+        class SlowOutput(FakeOutput):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.entered, self.gate = threading.Event(), threading.Event()
+                instances.append(self)
+
+            def note_on(self, note, velocity):
+                self.entered.set()
+                self.gate.wait(5)
+                super().note_on(note, velocity)
+
+        cp.MidiOut = SlowOutput
+        app = self.show()
+        analyze_file(app, self.song("a.wav"))
+        app.root.update()
+        app.listen_btn.invoke()
+        self.assertTrue(instances and instances[0].entered.wait(2))
+        started = time.monotonic()
+        app.quit()
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertTrue(app._closed)
+        instances[0].gate.set()
+        self.assertTrue(wait_until(lambda: instances[0].closed))
 
     def test_volume_is_saved_and_restored(self):
         app = self.show()
@@ -421,8 +644,11 @@ class GuiListenTest(TempAppTest):
         saved = gui.load_app_state(app._state_path)
         self.assertEqual(saved["ep_volume"], 35)
         app.listen_btn.invoke()
-        self.assertIn((7, 44), [args for _, name, args in self.outputs[-1].calls if name == "control_change"])
-        self.assertNotIn("set_volume", self.outputs[-1].names())
+        self.assertTrue(self.wait_output(1))
+        self.assertIn((7, 44), [args for _, name, args in self.outputs[0].calls if name == "control_change"])
+        self.assertNotIn("set_volume", self.outputs[0].names())
+        app.stop_listening()
+        self.assertTrue(wait_until(lambda: self.outputs[0].closed))
         _close_app(app)
         again = self.show()
         self.assertEqual(again.listen_volume.get(), 35)
