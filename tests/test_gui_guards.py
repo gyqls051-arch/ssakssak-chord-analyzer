@@ -795,6 +795,8 @@ class PackagingTest(unittest.TestCase):
         probe = (
             "import ctypes, ctypes.wintypes as wt, struct, sys, threading, time, tkinter as tk\n"
             f"sys.path.insert(0, {str(ROOT)!r})\n"
+            # 이 파일의 다른 시험처럼 analyze(librosa 필요)는 가짜로 둔다. 진짜를 부르면 librosa 가 없는 PC 에서는 시험이 가져오기에서 죽는다.
+            "sys.modules['analyze'] = __import__('types').ModuleType('analyze')\n"
             "import gui\n"
             "root = tk.Tk()\n"
             "root.withdraw()\n"
