@@ -121,6 +121,9 @@ jobs:
           SIGNED: ${{ steps.signapp.outputs.signed }}
         shell: pwsh
         run: |
+          # 서명 뒤 실행 파일 해시로 신뢰 배포 목록을 다시 만든다.
+          python scripts/make_keep_list.py dist/SsakSsakChordAnalyzer
+          if ($LASTEXITCODE -ne 0) { throw "make_keep_list failed" }
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           $isccArgs = @("installer.iss")
           if ($env:SIGNED -eq "true") {

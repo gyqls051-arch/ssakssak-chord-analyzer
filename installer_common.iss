@@ -1,6 +1,6 @@
 ﻿; 싹싹김치 설치본 공용 조각 (Inno Setup 6 / ISPP).
 ; 두 저장소에 같은 사본이 있습니다. 고치면 함께 고쳐야 합니다.
-; 사본 버전: 3 (앱 안 업데이트: 앱 종료 기다리기 · 완료 표시 · 앱 다시 켜기 · 소유권 해시 유지 · 링크 차단)
+; 사본 버전: 4 (신뢰 배포 목록 기반 소유권 · UTF-8 소유 목록 · 이전 목록 호환 · 링크 차단)
 ; 이 파일을 쓰는 installer.iss 에서 다음을 먼저 정의한다.
 ;   MyAppId, MyAppName, MyDirName, MyOutputBaseFilename, MyAppUserModelID, MySettingsDirName,
 ;   MyAppVersion, MyAppExeName, MyRepoURL, MyDataName, MyDistDir(dist 아래 앱 폴더 이름), MyAppMutex(앱의 단일 실행 잠금 이름, 'Local\...')
@@ -73,6 +73,11 @@ var
 
 const
   SSAK_MANIFEST_NAME = '.ssak-owned-files.txt';
+  SSAK_PACKAGE_LIST_NAME = '.ssak-package-files.txt';
+  SSAK_OWNED_HEADER_V1 = '# ssak-owned-v1';
+  SSAK_OWNED_HEADER_V2 = '# ssak-owned-v2-utf8';
+  SSAK_PACKAGE_HEADER = '# ssak-package-v1-utf8';
+  SSAK_INSTALL_MARKER_NAME = 'install-complete.txt';
 
 function GetFileAttributesW(lpFileName: String): DWORD; external 'GetFileAttributesW@kernel32.dll stdcall';
 const
@@ -380,127 +385,191 @@ var
   Low: String;
 begin
   Low := LowerCase(Rel);
-  Result := (Pos('\\', Low) = 0) and (Copy(Low, 1, 5) = 'unins')
+  Result := (ExtractFileDir(Rel) = '') and (Copy(Low, 1, 5) = 'unins')
     and ((ExtractFileExt(Low) = '.exe') or (ExtractFileExt(Low) = '.dat'));
 end;
 
+// Inno 6.7 의 Pos 는 비ASCII 문자가 앞에 있으면 위치가 어긋난다. Pos 없이 문자 단위로 검사한다.
 function IsSafeRelativePath(const Rel: String): Boolean;
 var
-  Rest, Seg: String;
-  P: Integer;
+  I, SegStart: Integer;
+  Seg: String;
+  C: Char;
 begin
   Result := False;
-  if (Rel = '') or (Rel[1] = '\') or (Rel[1] = '/') or (Pos(':', Rel) > 0) then
+  if (Rel = '') or (Rel[1] = '\') or (Rel[1] = '/') then
     Exit;
-  Rest := Rel;
-  while Rest <> '' do
+  SegStart := 1;
+  for I := 1 to Length(Rel) do
   begin
-    P := Pos('\', Rest);
-    if P = 0 then
-    begin
-      Seg := Rest;
-      Rest := '';
-    end
-    else
-    begin
-      Seg := Copy(Rest, 1, P - 1);
-      Rest := Copy(Rest, P + 1, Length(Rest));
-    end;
-    if (Seg = '') or (Seg = '.') or (Seg = '..') then
+    C := Rel[I];
+    if C = ':' then
       Exit;
+    if C = '/' then
+      Exit;
+    if C = '\' then
+    begin
+      Seg := Copy(Rel, SegStart, I - SegStart);
+      if (Seg = '') or (Seg = '.') or (Seg = '..') then
+        Exit;
+      SegStart := I + 1;
+    end;
   end;
+  Seg := Copy(Rel, SegStart, Length(Rel) - SegStart + 1);
+  if (Seg = '') or (Seg = '.') or (Seg = '..') then
+    Exit;
   Result := True;
 end;
 
-procedure AddManifestLine(const Rel, Hash: String);
-begin
-  SetArrayLength(SsakManifest, SsakManifestCount + 1);
-  SsakManifest[SsakManifestCount] := Rel + #9 + Hash;
-  Inc(SsakManifestCount);
-end;
-
-procedure ScanOwnedFiles(const Dir, RelDir, BackupFilesDir: String);
+function IsHexHash(const Hash: String): Boolean;
 var
-  R: TFindRec;
-  Rel, Full, BFull, Hash, BHash: String;
+  I: Integer;
+  C: Char;
 begin
-  if not FindFirst(AddBackslash(Dir) + '*', R) then
+  Result := Length(Hash) = 64;
+  if not Result then
     Exit;
-  try
-    repeat
-      if (R.Name <> '.') and (R.Name <> '..') then
-      begin
-        if RelDir = '' then
-          Rel := R.Name
-        else
-          Rel := RelDir + '\' + R.Name;
-        Full := AddBackslash(Dir) + R.Name;
-        if (R.Attributes and FILE_ATTRIBUTE_REPARSE_POINT) <> 0 then
-          Log('Manifest: skipped link ' + Rel)
-        else if (R.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
-          ScanOwnedFiles(Full, Rel, BackupFilesDir)
-        else if not ((RelDir = '') and ((CompareText(R.Name, SSAK_MANIFEST_NAME) = 0) or IsUninstallerFile(R.Name))) then
-        begin
-          try
-            Hash := LowerCase(GetSHA256OfFile(Full));
-          except
-            Hash := '';
-          end;
-          if Hash = '' then
-            Log('Manifest: unreadable ' + Rel)
-          else
-          begin
-            if BackupFilesDir = '' then
-              AddManifestLine(Rel, Hash)
-            else
-            begin
-              BFull := AddBackslash(BackupFilesDir) + Rel;
-              if not FileExists(BFull) then
-                AddManifestLine(Rel, Hash)
-              else
-              begin
-                try
-                  BHash := LowerCase(GetSHA256OfFile(BFull));
-                except
-                  BHash := '';
-                end;
-                if BHash <> Hash then
-                  AddManifestLine(Rel, Hash);
-              end;
-            end;
-          end;
-        end;
-      end;
-    until not FindNext(R);
-  finally
-    FindClose(R);
+  for I := 1 to 64 do
+  begin
+    C := Hash[I];
+    if not (((C >= '0') and (C <= '9')) or ((C >= 'a') and (C <= 'f'))) then
+    begin
+      Result := False;
+      Exit;
+    end;
   end;
 end;
 
+function IsReservedControlPath(const Rel: String): Boolean;
+begin
+  Result := (CompareText(Rel, SSAK_MANIFEST_NAME) = 0)
+    or (CompareText(Rel, SSAK_PACKAGE_LIST_NAME) = 0)
+    or IsUninstallerFile(Rel);
+end;
+
+procedure AddOwnedLine(const Rel, Hash: String);
+begin
+  SetArrayLength(SsakManifest, SsakManifestCount + 1);
+  SsakManifest[SsakManifestCount] := Rel + #9 + Hash;
+  SsakManifestCount := SsakManifestCount + 1;
+end;
+
+procedure DiscardOwnedManifest(const ManifestPath: String);
+begin
+  if FileExists(ManifestPath) and (not PathChainHasReparse(ManifestPath)) then
+  begin
+    if DeleteFile(ManifestPath) then
+      Log('Manifest: removed stale ownership list')
+    else
+      Log('Manifest: could not remove stale ownership list');
+  end;
+end;
+
+// 빌드가 실제로 배포하는 파일 목록(.ssak-package-files.txt)의 경로와 해시를 기준으로만
+// 설치 직후 현재 파일의 해시가 그대로인 것만 소유로 기록한다. 설치 폴더를 훑어 추정하지 않는다.
 procedure WriteOwnedManifest(const AppDir: String);
 var
-  ManifestPath, BackupFilesDir, Content: String;
-  I: Integer;
+  ManifestPath, PackagePath, MarkerPath, Line, Rel, Hash, Full, CurrentHash: String;
+  Trusted: TArrayOfString;
+  I, ValidEntries: Integer;
 begin
   ManifestPath := AddBackslash(AppDir) + SSAK_MANIFEST_NAME;
+  PackagePath := AddBackslash(AppDir) + SSAK_PACKAGE_LIST_NAME;
   if PathChainHasReparse(AppDir) or TreeHasReparse(AppDir) then
   begin
     Log('Manifest: skipped because of reparse point');
     Exit;
   end;
-  if SsakBackupDir <> '' then
-    BackupFilesDir := AddBackslash(SsakBackupDir) + 'files'
-  else
-    BackupFilesDir := '';
   SetArrayLength(SsakManifest, 1);
-  SsakManifest[0] := '# ssak-owned-v1';
+  SsakManifest[0] := SSAK_OWNED_HEADER_V2;
   SsakManifestCount := 1;
-  ScanOwnedFiles(AppDir, '', BackupFilesDir);
-  Content := '';
-  for I := 0 to SsakManifestCount - 1 do
-    Content := Content + SsakManifest[I] + #13#10;
-  if not SaveStringToFile(ManifestPath, Content, False) then
-    Log('Manifest: write failed');
+
+  if (not FileExists(PackagePath)) or PathChainHasReparse(PackagePath) then
+  begin
+    Log('Manifest: trusted package list missing or linked; files kept');
+    DiscardOwnedManifest(ManifestPath);
+    Exit;
+  end;
+  if not LoadStringsFromFile(PackagePath, Trusted) then
+  begin
+    Log('Manifest: trusted package list unreadable; files kept');
+    DiscardOwnedManifest(ManifestPath);
+    Exit;
+  end;
+  if (GetArrayLength(Trusted) = 0) or (Trusted[0] <> SSAK_PACKAGE_HEADER) then
+  begin
+    Log('Manifest: trusted package list header mismatch; files kept');
+    DiscardOwnedManifest(ManifestPath);
+    Exit;
+  end;
+
+  ValidEntries := 0;
+  for I := 1 to GetArrayLength(Trusted) - 1 do
+  begin
+    Line := Trusted[I];
+    if Trim(Line) = '' then
+      Continue;
+    if (Length(Line) <= 65) or (Copy(Line, Length(Line) - 64, 1) <> #9) then
+    begin
+      Log('Manifest: ignored malformed trusted entry');
+      Continue;
+    end;
+    Rel := Copy(Line, 1, Length(Line) - 65);
+    Hash := LowerCase(Copy(Line, Length(Line) - 63, 64));
+    if (not IsSafeRelativePath(Rel)) or (not IsHexHash(Hash)) or IsReservedControlPath(Rel) then
+    begin
+      Log('Manifest: ignored unsafe trusted entry');
+      Continue;
+    end;
+    ValidEntries := ValidEntries + 1;
+    Full := AddBackslash(AppDir) + Rel;
+    if PathChainHasReparse(Full) then
+    begin
+      Log('Manifest: kept linked installed path ' + Rel);
+      Continue;
+    end;
+    if not (FileExists(Full) and (not DirExists(Full))) then
+    begin
+      Log('Manifest: trusted file missing ' + Rel);
+      Continue;
+    end;
+    try
+      CurrentHash := LowerCase(GetSHA256OfFile(Full));
+    except
+      CurrentHash := '';
+    end;
+    if CurrentHash = Hash then
+      AddOwnedLine(Rel, Hash)
+    else
+      Log('Manifest: kept added/changed/unreadable file ' + Rel);
+  end;
+  if ValidEntries = 0 then
+  begin
+    Log('Manifest: trusted package list has no valid entries; files kept');
+    DiscardOwnedManifest(ManifestPath);
+    Exit;
+  end;
+
+  // 완료 표시는 설치 프로그램이 만든 파일이라 패키지 목록에 없다. 현재 내용의 해시로만 소유에 넣는다.
+  MarkerPath := AddBackslash(AppDir) + SSAK_INSTALL_MARKER_NAME;
+  if FileExists(MarkerPath) and (not PathChainHasReparse(MarkerPath)) then
+  begin
+    try
+      CurrentHash := LowerCase(GetSHA256OfFile(MarkerPath));
+    except
+      CurrentHash := '';
+    end;
+    if CurrentHash <> '' then
+      AddOwnedLine(SSAK_INSTALL_MARKER_NAME, CurrentHash);
+  end;
+
+  if SaveStringsToUTF8File(ManifestPath, SsakManifest, False) then
+    Log('Manifest: wrote UTF-8 ownership list (' + IntToStr(SsakManifestCount - 1) + ' entries)')
+  else
+  begin
+    Log('Manifest: write failed; files kept');
+    DiscardOwnedManifest(ManifestPath);
+  end;
 end;
 
 procedure RemoveEmptyDirs(const Dir: String);
@@ -541,33 +610,51 @@ end;
 procedure RemoveOwnedInstalledFiles(const AppDir: String);
 var
   Lines: TArrayOfString;
-  I, P: Integer;
-  Line, Rel, Hash, Full, ManifestPath: String;
+  I: Integer;
+  Line, Rel, Hash, Full, ManifestPath, PackagePath, Header: String;
+  Legacy: Boolean;
 begin
   ManifestPath := AddBackslash(AppDir) + SSAK_MANIFEST_NAME;
+  PackagePath := AddBackslash(AppDir) + SSAK_PACKAGE_LIST_NAME;
   if (not FileExists(ManifestPath)) or PathChainHasReparse(ManifestPath) then
+  begin
+    Log('Uninstall: ownership list missing; files kept');
     Exit;
+  end;
   if not LoadStringsFromFile(ManifestPath, Lines) then
   begin
     Log('Uninstall: manifest unreadable; files kept');
     Exit;
   end;
-  if (GetArrayLength(Lines) = 0) or (Lines[0] <> '# ssak-owned-v1') then
+  if GetArrayLength(Lines) = 0 then
+  begin
+    Log('Uninstall: manifest empty; files kept');
+    Exit;
+  end;
+  Header := Lines[0];
+  Legacy := Header = SSAK_OWNED_HEADER_V1;
+  if (not Legacy) and (Header <> SSAK_OWNED_HEADER_V2) then
   begin
     Log('Uninstall: manifest header mismatch; files kept');
     Exit;
   end;
+  if Legacy then
+    Log('Uninstall: legacy v1 ownership list recognized')
+  else
+    Log('Uninstall: UTF-8 v2 ownership list recognized');
   for I := 1 to GetArrayLength(Lines) - 1 do
   begin
     Line := Lines[I];
     if Trim(Line) = '' then
       Continue;
-    P := Pos(#9, Line);
-    if P <= 0 then
+    if (Length(Line) <= 65) or (Copy(Line, Length(Line) - 64, 1) <> #9) then
+    begin
+      Log('Uninstall: bad manifest entry');
       Continue;
-    Rel := Copy(Line, 1, P - 1);
-    Hash := LowerCase(Copy(Line, P + 1, Length(Line)));
-    if (not IsSafeRelativePath(Rel)) or (Length(Hash) <> 64) then
+    end;
+    Rel := Copy(Line, 1, Length(Line) - 65);
+    Hash := LowerCase(Copy(Line, Length(Line) - 63, 64));
+    if (not IsSafeRelativePath(Rel)) or (not IsHexHash(Hash)) or IsReservedControlPath(Rel) then
     begin
       Log('Uninstall: bad manifest entry');
       Continue;
@@ -595,6 +682,8 @@ begin
   end;
   if not PathChainHasReparse(ManifestPath) then
     DeleteFile(ManifestPath);
+  if FileExists(PackagePath) and (not PathChainHasReparse(PackagePath)) then
+    DeleteFile(PackagePath);
   if not PathChainHasReparse(AppDir) then
     RemoveEmptyDirs(AppDir);
 end;
