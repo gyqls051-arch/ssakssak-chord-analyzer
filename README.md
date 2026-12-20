@@ -141,7 +141,7 @@ $ErrorActionPreference='Stop'; $m='ssakssak-mouse-macro'; $c='ssakssak-chord-ana
 | `tests/test_gui_guards.py` | 단일 실행, 업데이트 안내, 주소 검증, 배포 설정 테스트 |
 | `tests/test_new_look.py` | 화면 상태, 글자 대비, 묶음 파일 테스트 |
 | `tests/test_unwritable_storage.py` | 설정 폴더 쓰기 거부, 최근 분석 비우기와 종료, 나란한조 표시 테스트 |
-| `ssak_update.py`, `ssak_installer.py` | 싹싹김치 공용 업데이트 모듈의 사본 (여기서 고치지 않음) |
+| `ssak_update.py`, `publisher_update.py`, `update_controller.py` | 싹싹김치 공용 업데이트 모듈의 사본 (여기서 고치지 않음). 앱마다 다른 값은 `update_product.py` |
 | `THIRD_PARTY_LICENSES.md` | 포함된 오픈소스 고지 |
 | `build_exe.bat` | 원클릭 빌드 스크립트 |
 | `dist/SsakSsakChordAnalyzer/` | 배포용 GUI 프로그램(폴더형) |
