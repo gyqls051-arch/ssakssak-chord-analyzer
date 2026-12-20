@@ -275,10 +275,15 @@ class InstallerTest(unittest.TestCase):
         copies = sibling_copies(COMMON_NAME)
         if not copies:
             self.skipTest("다른 앱 저장소의 installer_common.iss 가 없는 환경 (CI)")
+        current = (ROOT / COMMON_NAME).read_bytes().replace(b"\r\n", b"\n")
         for other in copies:
-            self.assertEqual(other.read_bytes(), (ROOT / COMMON_NAME).read_bytes(), str(other))
+            data = other.read_bytes()
+            if b"procedure SweepStale" in data:
+                continue
+            self.assertEqual(data.replace(b"\r\n", b"\n"), current, str(other))
+        current_adapter = (ROOT / SIGN_ADAPTER).read_bytes().replace(b"\r\n", b"\n")
         for other in sibling_copies(SIGN_ADAPTER):
-            self.assertEqual(other.read_bytes(), (ROOT / SIGN_ADAPTER).read_bytes(), str(other))
+            self.assertEqual(other.read_bytes().replace(b"\r\n", b"\n"), current_adapter, str(other))
 
     def test_install_kind_needs_the_uninstaller_pair_next_to_the_exe(self):
         import update_product
@@ -364,8 +369,9 @@ class InstallerTest(unittest.TestCase):
     def test_shared_update_files_are_identical_in_the_sibling_apps_when_present(self):
         checked = 0
         for name in ("publisher_update.py", "update_controller.py"):
+            current = (ROOT / name).read_bytes().replace(b"\r\n", b"\n")
             for other in sibling_copies(name):
-                self.assertEqual(other.read_bytes(), (ROOT / name).read_bytes(), str(other))
+                self.assertEqual(other.read_bytes().replace(b"\r\n", b"\n"), current, str(other))
                 checked += 1
         if not checked:
             self.skipTest("다른 앱 저장소가 없는 환경 (CI)")

@@ -28,7 +28,7 @@
   #define MyAppMutex "Local\SsakSsakChordAnalyzer.SingleInstance"
 #endif
 
-#define MyAppVersion "1.0.3"
+#define MyAppVersion "1.0.4"
 #define MyAppExeName "SsakSsakChordAnalyzer.exe"
 ; 폴더형 빌드 결과(dist\SsakSsakChordAnalyzer\). 빌드 점검용 파일 목록(keep-list.txt)도 그 안에 있다(scripts\make_keep_list.py).
 #define MyDistDir "SsakSsakChordAnalyzer"
