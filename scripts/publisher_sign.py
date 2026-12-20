@@ -45,6 +45,11 @@ DPAPI_LABEL = "ssak-update-key"
 MIN_GH_VERSION = (2, 102, 0)
 
 
+def gh_executable() -> str:
+    """GH_PATH 가 있으면 그 실행 파일을, 없으면 PATH 의 gh 를 쓴다."""
+    return os.environ.get("GH_PATH") or "gh"
+
+
 def default_key_file() -> Path:
     base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
     return Path(base) / "SsakKimchi" / "publisher-keys" / f"{pu.PRODUCT}.key.dpapi"
@@ -145,7 +150,7 @@ def _gh_version_tuple(text: str) -> tuple[int, int, int] | None:
 def check_gh_version(runner=subprocess.run) -> str | None:
     """gh attestation verify 의 출처 검증 결함을 피하려고 최소 버전(2.102.0)을 강제한다. 문제가 있으면 이유 글, 없으면 None."""
     try:
-        done = runner(["gh", "--version"], capture_output=True, text=True, check=False, timeout=30)
+        done = runner([gh_executable(), "--version"], capture_output=True, text=True, check=False, timeout=30)
     except (OSError, subprocess.SubprocessError) as exc:
         return ("gh 명령을 실행하지 못했습니다(" + type(exc).__name__
                 + "). GitHub CLI(gh) 2.102.0 이상을 설치하고 로그인한 뒤 다시 하세요.")
@@ -163,7 +168,7 @@ def verify_attestation(setup: Path, version: str, commit: str, runner=subprocess
     problem = check_gh_version(runner)
     if problem:
         return problem
-    cmd = ["gh", "attestation", "verify", str(setup), "--repo", pu.REPOSITORY,
+    cmd = [gh_executable(), "attestation", "verify", str(setup), "--repo", pu.REPOSITORY,
            "--signer-workflow", f"{pu.REPOSITORY}/.github/workflows/release.yml",
            "--source-ref", f"refs/tags/v{version}", "--source-digest", commit, "--deny-self-hosted-runners"]
     try:
