@@ -1,10 +1,10 @@
 # 탐색기와 작업 관리자에 보이는 이름은 FileDescription 이다.
-# ProductName 은 바꾸지 않는다. 이미 나간 판과 업데이트 검사(ssak_installer.py, tools/sign_release.ps1)가 이 글자를 그대로 비교한다.
+# ProductName 은 한글 표시 이름과 같게 두고, 앱 안 업데이트 검사(ssak_installer.py)·서명 검증(tools/sign_release.ps1)의 제품 값과 똑같이 맞춘다.
 VSVersionInfo(
  ffi=FixedFileInfo(filevers=(1, 0, 3, 0),prodvers=(1, 0, 3, 0),mask=0x3f,flags=0,OS=0x40004,fileType=0x1,subtype=0,date=(0,0)),
  kids=[StringFileInfo([StringTable('041204B0',[
  StringStruct('CompanyName','싹싹김치'),StringStruct('FileDescription','싹싹곡분석'),
- StringStruct('FileVersion','1.0.3'),StringStruct('InternalName','SsakSsak Chord Analyzer'),
- StringStruct('OriginalFilename','SsakSsakChordAnalyzer.exe'),StringStruct('ProductName','SsakSsak Chord Analyzer'),
+ StringStruct('FileVersion','1.0.3'),StringStruct('InternalName','싹싹곡분석'),
+ StringStruct('OriginalFilename','SsakSsakChordAnalyzer.exe'),StringStruct('ProductName','싹싹곡분석'),
  StringStruct('ProductVersion','1.0.3'),StringStruct('LegalCopyright','Copyright 2026 싹싹김치')
  ])]),VarFileInfo([VarStruct('Translation',[1042,1200])])])

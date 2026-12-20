@@ -9,7 +9,10 @@ mp3/wav(및 flac/ogg) 파일을 분석해서 **코드 진행**과 **조성(키)*
 
 ## 가장 쉬운 사용법 (GUI 프로그램)
 
-**`dist/SsakSsakChordAnalyzer.exe`를 더블클릭**하세요. 파이썬 설치가 필요 없습니다.
+**설치판 `SsakSsakChordAnalyzer-Setup.exe`**를 실행해 설치한 뒤 시작 메뉴나 바탕 화면의 `싹싹곡분석`을 여세요.
+관리자 권한 없이 사용자 폴더(`%LOCALAPPDATA%\Programs\SsakSsakChordAnalyzer`)에 설치되고, 제거할 때 설정은 기본으로 남겨 둡니다.
+설치 없이 쓰려면 **무설치판 `SsakSsakChordAnalyzer.exe`**를 더블클릭하면 됩니다. 파이썬 설치가 필요 없습니다.
+두 판 모두 같은 설정 폴더(`%LOCALAPPDATA%\SsakSsakChordAnalyzer`)를 쓰므로 무설치판에서 쓰던 설정과 최근 분석이 설치판에도 그대로 이어집니다.
 
 1. **[음원 열기]** — mp3/wav/flac/ogg 파일 선택 (창 안으로 끌어다 놓기도 가능)
 2. **[분석 시작]** — 버튼을 눌러야 분석 시작 (진행바로 6단계 진행 상황 표시)

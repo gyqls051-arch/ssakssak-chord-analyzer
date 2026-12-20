@@ -1270,7 +1270,7 @@ class App:
         self._update_requested = False  # 사용자가 직접 눌렀을 때만 "최신/연결 실패"를 알린다
         self._pending_update = None     # 작업 중에 온 안내는 끝난 뒤에 보여 준다
         self._update_client = UpdateClient(
-            UpdateConfig("ssakssak-chord-analyzer", "SsakSsakChordAnalyzer.exe", "portable", "SsakSsak Chord Analyzer"),
+            UpdateConfig("ssakssak-chord-analyzer", "SsakSsakChordAnalyzer.exe", "portable", ui_kit.APP_NAME),
             APP_VERSION, self._update_results.put)
         self._update_client.recover()
         self._start_update_check(manual=False)
