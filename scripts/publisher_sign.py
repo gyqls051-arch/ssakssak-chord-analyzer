@@ -106,7 +106,7 @@ def make_manifest(version: str, size: int, sha256: str, source: str, key, *, now
     """오너가 확인해 넣은 값만으로 서명 목록을 만든다(파일을 읽지도 받지도 않는다). 앱과 같은 검증 함수로 한 번 더 확인한다."""
     pu.version_tuple(version)
     if type(size) is not int or not pu.MIN_SIZE <= size <= pu.MAX_SIZE:
-        raise ValueError("크기가 앱이 받아들이는 범위(5MB~200MB)가 아닙니다")
+        raise ValueError("크기가 앱이 받아들이는 범위(5MB~400MB)가 아닙니다")
     if not isinstance(sha256, str) or re.fullmatch("[a-f0-9]{64}", sha256) is None:
         raise ValueError("sha256 은 64자리 소문자 16진수여야 합니다")
     if not isinstance(source, str) or re.fullmatch("[a-f0-9]{40}", source) is None:
