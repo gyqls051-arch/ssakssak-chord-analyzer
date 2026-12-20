@@ -1,3 +1,5 @@
+# 두 저장소에 같은 사본이 있습니다. 고치면 함께 고쳐야 합니다.
+# 사본 버전: 1
 param(
  [Parameter(Mandatory=$true, Position=0)][string]$File
 )

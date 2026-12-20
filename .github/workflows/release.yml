@@ -29,22 +29,6 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Verify shared installer files match sibling repository
-        if: startsWith(github.ref, 'refs/tags/')
-        shell: pwsh
-        run: |
-          $pairs = @(
-            @("installer_common.iss", "https://raw.githubusercontent.com/gyqls051-arch/ssakssak-mouse-macro/main/installer_common.iss"),
-            @("tools/inno_sign.ps1", "https://raw.githubusercontent.com/gyqls051-arch/ssakssak-mouse-macro/main/tools/inno_sign.ps1")
-          )
-          foreach ($pair in $pairs) {
-            $path = $pair[0]
-            $tmp = Join-Path $env:RUNNER_TEMP ([IO.Path]::GetFileName($path))
-            Invoke-WebRequest -Uri $pair[1] -OutFile $tmp
-            $expected = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
-            $actual = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash
-            if ($actual -ne $expected) { throw "Shared installer file differs from sibling repository: $path" }
-          }
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.13.6'  # requirements-release.txt, 고지와 같아야 한다

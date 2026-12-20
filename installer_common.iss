@@ -1,5 +1,6 @@
 ﻿; 싹싹김치 설치본 공용 조각 (Inno Setup 6 / ISPP).
-; 두 앱 저장소의 installer_common.iss 는 같은 내용이어야 한다 (tests/test_installer.py 가 대조한다).
+; 두 저장소에 같은 사본이 있습니다. 고치면 함께 고쳐야 합니다.
+; 사본 버전: 1
 ; 이 파일을 쓰는 installer.iss 에서 다음을 먼저 정의한다.
 ;   MyAppId, MyAppName, MyDirName, MyOutputBaseFilename, MyAppUserModelID, MySettingsDirName,
 ;   MyAppVersion, MyAppExeName, MyRepoURL, MyDataName

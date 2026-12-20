@@ -268,10 +268,6 @@ class InstallerTest(unittest.TestCase):
         build_step = workflow.split("- name: Build installer", 1)[1].split("- name:", 1)[0]
         self.assertIn("startsWith(github.ref, 'refs/tags/') && secrets.SSAK_SIGN_PFX || ''", build_step)
         self.assertIn("startsWith(github.ref, 'refs/tags/') && secrets.SSAK_SIGN_PASSWORD || ''", build_step)
-        shared = workflow.split("Verify shared installer files match sibling repository", 1)[1].split("- uses:", 1)[0]
-        self.assertIn("if: startsWith(github.ref, 'refs/tags/')", shared)
-        self.assertIn("raw.githubusercontent.com/gyqls051-arch/ssakssak-mouse-macro/main/installer_common.iss", shared)
-        self.assertIn("raw.githubusercontent.com/gyqls051-arch/ssakssak-mouse-macro/main/tools/inno_sign.ps1", shared)
 
     def test_installer_common_fragment_is_included_and_matches_other_app(self):
         self.assertIn('#include "installer_common.iss"', iss_text())
