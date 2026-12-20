@@ -33,6 +33,7 @@ from tkinter import filedialog, ttk
 from PIL import Image, ImageDraw
 
 import analyze
+import chord_player
 import report_link
 import ssak_update
 import ui_kit
@@ -517,6 +518,7 @@ def default_app_state() -> dict:
         "use_sevenths": True,
         "last_dir": "",
         "window_geometry": None,
+        "ep_volume": 70,
     }
 
 
@@ -528,6 +530,9 @@ def _normalize_app_state(raw) -> dict:
         state["use_sevenths"] = raw["use_sevenths"]
     state["last_dir"] = _clean_path_str(raw.get("last_dir"))
     state["window_geometry"] = _sanitize_geometry(raw.get("window_geometry"))
+    volume = raw.get("ep_volume")
+    if isinstance(volume, (int, float)) and not isinstance(volume, bool) and math.isfinite(volume):
+        state["ep_volume"] = max(0, min(100, int(round(volume))))
     return state
 
 
@@ -567,6 +572,7 @@ def save_app_state(path: str | os.PathLike[str], state: dict) -> dict:
         "use_sevenths": normalized["use_sevenths"],
         "last_dir": normalized["last_dir"],
         "window_geometry": normalized["window_geometry"],
+        "ep_volume": normalized["ep_volume"],
     }
     _atomic_write_json(pathlib.Path(path), payload)
     return normalized
@@ -1270,6 +1276,8 @@ class App:
         self._dialog_queue = collections.deque()
         self._cancel = threading.Event()
         self._closed = False
+        self._player = None
+        self._listen_after_id = None
         self._drop_target = None
         self._ipc_server = None
         self._last_update_info = None
@@ -1290,9 +1298,9 @@ class App:
         self._build_main()
         self._build_settings()
         # Tab 은 쌓인 순서로 움직인다. 눈에 보이는 순서(위에서 아래, 왼쪽에서 오른쪽, 광고는 끝)로 다시 쌓는다
-        for widget in (self.sevenths_check, self.analyze_btn, self.cancel_btn, self.folder_btn, self.doc_btn,
-                       self.image_btn, self.midi_btn, self.footer, self.adbar):
-            widget.lift()
+        for widget in (self.sevenths_check, self.analyze_btn, self.cancel_btn, self.listen_btn, self.listen_volume,
+                       self.folder_btn, self.doc_btn, self.image_btn, self.midi_btn, self.footer, self.adbar):
+            tk.Misc.tkraise(widget)
         root.bind("<Configure>", self._on_window_resize)
         root.bind("<Escape>", lambda _e: self.close_settings())
         ui_kit.tint_title_bar(root, self.kit.theme, self.kit.theme.band)
@@ -1445,13 +1453,25 @@ class App:
         self.tools.pack(fill="x", padx=(px(28), px(24)), pady=(px(12), px(4)))
         ttk.Label(self.tools, text="코드 진행", style="H2.TLabel").pack(side="left")
         self.view_btn = self._button(self.tools, "글로 보기", self.toggle_view, "Bare.TButton", "list")
-        self.analyze_btn = self._button(self.tools, "분석 시작", self.on_analyze, icon="play", state="disabled")
+        self.analyze_btn = self._button(self.tools, "분석 시작", self.on_analyze, icon="cards", state="disabled")
         self.analyze_btn.pack(side="right")
         self.cancel_btn = self._button(self.tools, "분석 중단", self.cancel_analysis, icon="stop", state="disabled")
+        self.listen_btn = self._button(self.tools, "코드 듣기", self.toggle_listen, "Soft.TButton", "play",
+                                       state="disabled")
         self.sevenths_var = tk.BooleanVar(value=bool(self._state.get("use_sevenths", True)))
         self.sevenths_check = ttk.Checkbutton(self.tools, text="7th 코드 인식", variable=self.sevenths_var,
                                               command=self.on_toggle_sevenths)
         self.sevenths_check.pack(side="right", padx=(0, px(14)))
+
+        # 결과 화면의 작은 소리 조절 줄
+        self.listen_bar = ttk.Frame(self.main)
+        ttk.Label(self.listen_bar, text="소리", style="Muted.TLabel").pack(side="left", padx=(0, px(2)))
+        self.listen_volume = ui_kit.VolumeScale(self.listen_bar, self.kit,
+                                                value=self._state.get("ep_volume", 70),
+                                                command=self.on_listen_volume)
+        self.listen_volume.pack(side="left")
+        self.listen_hint = ttk.Label(self.listen_bar, text="카드를 누르면 그 코드부터 들어요", style="Muted.TLabel")
+        self.listen_hint.pack(side="left", padx=(px(12), 0))
 
         # 보여 주는 곡과 고른 파일이 다를 때만 나오는 줄, 분석 중에만 나오는 진행 막대
         self.result_banner_var = tk.StringVar(value="표시 중인 분석 결과 없음")
@@ -1467,6 +1487,7 @@ class App:
         self.text = ScrolledText(self.body, wrap="word", width=1, height=1, state="disabled", padx=px(4), pady=px(4))
         self.text.grid(row=0, column=0, sticky="nswe")
         self.cards = ui_kit.ChordCards(self.body, kit)
+        self.cards.on_card_click = self.on_card_clicked
         self.cards.grid(row=0, column=0, sticky="nswe")
         self.guide = ttk.Frame(self.body)
         self.guide.grid(row=0, column=0, sticky="nswe")
@@ -1605,7 +1626,7 @@ class App:
         self.analyze_btn.configure(text=self._analyze_label())
         for btn, icon, wanted, usual in (
                 (self.open_btn, "folder", not self.last_input, "Band.Line.TButton"),
-                (self.analyze_btn, "retry" if current else "play",
+                (self.analyze_btn, "retry" if current else "cards",
                  self.last_input and not current and not self.running, "Line.TButton"),
                 (self.midi_btn, "music", current and idle, "Soft.TButton")):
             style = ("Band.Primary.TButton" if "Band" in usual else "Primary.TButton") if wanted else usual
@@ -1623,8 +1644,17 @@ class App:
             self.progress.pack(fill="x", padx=(self.px(28), self.px(24)), pady=(self.px(4), 0), after=self.tools)
         else:
             self.progress.pack_forget()
+        show_listen = has_result and not self.running
+        if show_listen:
+            if not self.listen_btn.winfo_manager():
+                self.listen_btn.pack(side="left", padx=(self.px(8), 0))
+            self.listen_bar.pack(fill="x", padx=(self.px(28), self.px(24)), pady=0, after=self.tools)
+        else:
+            self.listen_btn.pack_forget()
+            self.listen_bar.pack_forget()
+        anchor = self.listen_bar if show_listen else self.tools
         if has_result and not current and not self.running:
-            self.result_banner.pack(fill="x", padx=(self.px(28), self.px(24)), pady=(self.px(4), 0), after=self.tools)
+            self.result_banner.pack(fill="x", padx=(self.px(28), self.px(24)), pady=(self.px(4), 0), after=anchor)
         else:
             self.result_banner.pack_forget()
 
@@ -1868,6 +1898,7 @@ class App:
         recent = self._recent
         if not (0 <= index < len(recent)):
             return False
+        self.stop_listening()
         entry = recent[index]
         path = entry["path"]
         self.result = {
@@ -2241,6 +2272,7 @@ class App:
         self.status_var.set("브라우저를 열지 못했습니다. 내용을 복사했으니 브라우저를 열고 붙여 넣어 주세요.")
 
     def on_close(self):
+        self.stop_listening()
         if self._update_installing:
             self.status_var.set("업데이트를 적용하는 중입니다. 잠시만 기다려 주세요…")
         elif self.exporting:
@@ -2293,6 +2325,12 @@ class App:
         self.quit()
 
     def _cleanup_resources(self):
+        self.stop_listening(update_ui=False)
+        if getattr(self, "listen_volume", None) is not None and getattr(self, "_state", None) is not None:
+            try:
+                self._state["ep_volume"] = int(self.listen_volume.get())
+            except (tk.TclError, ValueError):
+                pass
         poll_id = getattr(self, "_poll_after_id", None)
         if poll_id is not None:
             self._poll_after_id = None
@@ -2327,6 +2365,7 @@ class App:
             ipc.close()
 
     def quit(self):
+        self.stop_listening(update_ui=False)
         self._cancel.set()
         self._update.cancel()  # 받아 둔 업데이트 파일 정리
         self._cleanup_resources()
@@ -2354,6 +2393,7 @@ class App:
 
         새 분석이 성공할 때까지 이전 분석 결과와 내보내기 기능은 유지한다.
         """
+        self.stop_listening()
         self.last_input = path
         self.close_settings()
         state_note = ""
@@ -2384,6 +2424,12 @@ class App:
         self.cancel_btn.config(state=state(self.running and not self._cancel.is_set()))
         for btn in (self.doc_btn, self.image_btn, self.midi_btn):
             btn.config(state=state(idle and self.result.get("segments")))
+        listen_btn = getattr(self, "listen_btn", None)
+        if listen_btn is not None:
+            playing = self._player is not None and self._player.is_playing()
+            can_listen = (bool(self.result.get("segments")) and not self.running and not self._update_installing
+                          and (playing or not self.exporting))
+            listen_btn.config(state=state(can_listen))
         recent_combo = getattr(self, "recent_combo", None)
         if recent_combo is not None:
             recent_combo.config(state="readonly" if idle else "disabled")
@@ -2393,12 +2439,157 @@ class App:
             clear_recent_btn.config(state=state(idle and has_recent))
         self._refresh_view()
 
+    # --- 코드 듣기 (EP) ---
+
+    def _listen_volume_value(self) -> int:
+        if getattr(self, "listen_volume", None) is not None:
+            try:
+                return int(self.listen_volume.get())
+            except (tk.TclError, ValueError):
+                pass
+        state = getattr(self, "_state", None) or {}
+        try:
+            return max(0, min(100, int(round(float(state.get("ep_volume", 70))))))
+        except (TypeError, ValueError, OverflowError):
+            return 70
+
+    def on_listen_volume(self, value):
+        volume = max(0, min(100, int(round(float(value)))))
+        widget = getattr(self, "listen_volume", None)
+        if widget is not None and widget.get() != volume:
+            widget.set(volume, notify=False)
+        if getattr(self, "_state", None) is not None:
+            self._state["ep_volume"] = volume
+            if not self._save_state():
+                self.status_var.set("소리 크기를 저장하지 못했습니다 — 이번 실행에만 적용됩니다")
+        player = getattr(self, "_player", None)
+        if player is not None:
+            player.set_volume(volume)
+
+    def _update_listen_button(self, playing: bool):
+        btn = getattr(self, "listen_btn", None)
+        if btn is None:
+            return
+        try:
+            btn.configure(text="멈춤" if playing else "코드 듣기",
+                          image=self._button_icon("stop" if playing else "play", "Soft.TButton"))
+        except tk.TclError:
+            pass
+
+    def toggle_listen(self):
+        if self._update_installing or self.running:
+            return
+        player = getattr(self, "_player", None)
+        if player is not None and player.is_playing():
+            self.stop_listening()
+            self.status_var.set("코드 듣기를 멈췄어요")
+            return
+        self.start_listening(0)
+
+    def on_card_clicked(self, index):
+        if self._update_installing or self.running:
+            return
+        if not self.result.get("segments"):
+            return
+        self.start_listening(index)
+
+    def start_listening(self, index=0) -> bool:
+        segments = list(self.result.get("segments") or ())
+        if not segments or self.running or self._update_installing:
+            return False
+        if self._show_as_text:
+            self._show_as_text = False
+            self._refresh_view()
+        self.stop_listening(update_ui=False)
+        player = chord_player.ChordPlayer(segments, volume=self._listen_volume_value())
+        try:
+            player.play(index)
+        except chord_player.MidiUnavailable as exc:
+            self._player = None
+            message = str(exc) or chord_player.DEVICE_ERROR
+            self.status_var.set(message)
+            self.dialog("코드 듣기", "소리를 낼 수 없습니다", message, [("확인", None)])
+            self.refresh_buttons()
+            return False
+        self._player = player
+        self.refresh_buttons()
+        self.cards.set_current(player.current_index())
+        self._update_listen_button(True)
+        self.status_var.set("코드 듣는 중 — 카드를 누르면 그 코드부터 들어요")
+        self._schedule_listen_tick()
+        return True
+
+    def stop_listening(self, update_ui: bool = True):
+        after_id = getattr(self, "_listen_after_id", None)
+        self._listen_after_id = None
+        if after_id is not None:
+            try:
+                self.root.after_cancel(after_id)
+            except (tk.TclError, AttributeError):
+                pass
+        player, self._player = getattr(self, "_player", None), None
+        if player is not None:
+            try:
+                player.stop()
+            except Exception:
+                pass
+        if update_ui:
+            cards = getattr(self, "cards", None)
+            if cards is not None:
+                try:
+                    cards.set_current(None)
+                except tk.TclError:
+                    pass
+            self._update_listen_button(False)
+            try:
+                self.refresh_buttons()
+            except tk.TclError:
+                pass
+
+    def _schedule_listen_tick(self):
+        after_id = getattr(self, "_listen_after_id", None)
+        if after_id is not None:
+            try:
+                self.root.after_cancel(after_id)
+            except (tk.TclError, AttributeError):
+                pass
+        try:
+            self._listen_after_id = self.root.after(50, self._listen_tick)
+        except tk.TclError:
+            self._listen_after_id = None
+
+    def _listen_tick(self):
+        self._listen_after_id = None
+        if self._closed:
+            return
+        player = getattr(self, "_player", None)
+        if player is None:
+            return
+        if not player.is_playing():
+            self._player = None
+            cards = getattr(self, "cards", None)
+            if cards is not None:
+                try:
+                    cards.set_current(None)
+                except tk.TclError:
+                    pass
+            self._update_listen_button(False)
+            self.refresh_buttons()
+            self.status_var.set("코드 듣기를 마쳤어요")
+            return
+        index = player.current_index()
+        cards = getattr(self, "cards", None)
+        if cards is not None and cards.current != index:
+            cards.set_current(index)
+        self._schedule_listen_tick()
+
     def on_analyze(self):
         if self._update_installing or self.busy or not self.last_input:
             return
         self.start(self.last_input)
 
     def start(self, path: str):
+        self.stop_listening()
         self.running = True
         self._cancel.clear()
         if self.result.get("segments"):
@@ -2892,11 +3083,14 @@ class App:
 
     def _save_for_update(self) -> bool:
         """설치 프로그램을 띄우기 전에 창 위치와 앱 설정을 저장한다. 저장하지 못하면 False (업데이트를 멈추고 앱을 켜 둔다)."""
+        self.stop_listening(update_ui=False)
         try:
             self._capture_window_geometry()
             if getattr(self, "sevenths_var", None) is not None:
                 self._state["use_sevenths"] = bool(self.sevenths_var.get())
-        except tk.TclError:
+            if getattr(self, "listen_volume", None) is not None:
+                self._state["ep_volume"] = int(self.listen_volume.get())
+        except (tk.TclError, ValueError):
             pass
         return bool(self._save_state())
 
@@ -2921,6 +3115,7 @@ class App:
         self.dialog("새 버전 안내", f"새 버전(v{latest})이 있습니다", "\n\n".join(parts), buttons)
 
     def _begin_update(self, latest: str):
+        self.stop_listening()
         reason = self._update.start(latest)
         if reason:
             self._show_update_refused(reason)
@@ -2943,10 +3138,12 @@ class App:
             self.update_btn.config(state="normal")
             self._show_ready_dialog(info)
         elif state == "installing":
+            self.stop_listening(update_ui=False)
             self._update_installing = True
             self.status_var.set("설치 프로그램을 여는 중입니다…")
         elif state == "handed_off":
             # 설치 프로그램이 떠 있는 것을 확인했다. 설정은 설치 전에 저장했으므로 확인창 없이 닫는다.
+            self.stop_listening(update_ui=False)
             self._cleanup_resources()
             self._closed = True
             self.root.destroy()
@@ -2985,6 +3182,7 @@ class App:
                     on_close=self._update.cancel)
 
     def _install_update(self):
+        self.stop_listening()
         reason = self._update.confirm_install()
         if reason:
             self._show_update_refused(reason)
@@ -3011,6 +3209,7 @@ class App:
                  ("다시 설치하기", self._resume_update)]))
 
     def _resume_update(self):
+        self.stop_listening()
         reason = self._update.resume()
         if reason:
             self._show_update_refused(reason)
@@ -3022,6 +3221,7 @@ class App:
     def _quit_for_update(self):
         if self._closed:
             return
+        self.stop_listening(update_ui=False)
         self._cleanup_resources()
         self._closed = True
         self.root.destroy()

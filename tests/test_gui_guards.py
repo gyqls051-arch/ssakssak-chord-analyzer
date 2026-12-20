@@ -710,7 +710,7 @@ class PackagingTest(unittest.TestCase):
         names = {re.match(r"[\w-]+", x)[0] for x in self.requirements()}
         imports = set(re.findall(r"^\s*(?:import|from) (\w+)", read("analyze.py") + read("gui.py") + read("ui_kit.py"), re.M))
         imports = {{"PIL": "pillow"}.get(name, name) for name in imports}
-        local = {"analyze", "report_link", "ssak_update", "publisher_update", "update_controller",
+        local = {"analyze", "chord_player", "report_link", "ssak_update", "publisher_update", "update_controller",
                  "update_product", "ui_kit", "version"}
         self.assertLessEqual(imports - set(sys.stdlib_module_names) - local, names)
         notices = read("THIRD_PARTY_LICENSES.md")
