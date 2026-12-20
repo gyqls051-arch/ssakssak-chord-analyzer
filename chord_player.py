@@ -17,6 +17,8 @@ DEVICE_ERROR = "이 PC에서 소리를 낼 수 없어요. 미디로 저장해서
 CLOSE_ATTEMPTS = 3  # midiOutClose 가 실패하면 음을 끄고 이 횟수만큼 다시 닫는다
 CLOSE_RETRY_SECONDS = 0.02
 _DEVICE_GATE = threading.Lock()  # 재생 스레드끼리 장치를 한 번에 하나만 쓰게 한다(화면 쪽은 기다리지 않음)
+# 닫지 못한 장치들은 앱 전체에서 하나의 목록에 모아, 다음 재생 스레드가 새 장치를 열기 전에 다시 닫는다.
+_pending_closes = []
 
 
 class MidiUnavailable(RuntimeError):
@@ -142,7 +144,6 @@ class ChordPlayer:
         self._error = None
         self._start_clock = None
         self._start_index = 0
-        self._pending_closes = []
 
     @staticmethod
     def _clamp(value) -> int:
@@ -244,19 +245,16 @@ class ChordPlayer:
             self._session = None
 
     def _retry_pending_closes(self) -> None:
-        with self._lock:
-            pending, self._pending_closes = self._pending_closes, []
+        # _DEVICE_GATE 안의 재생 스레드만 이 목록을 읽고 쓴다.
         still = []
-        for output in pending:
+        for output in list(_pending_closes):
             try:
                 result = output.close()
             except Exception:
                 result = False
             if result is False:
                 still.append(output)
-        if still:
-            with self._lock:
-                self._pending_closes.extend(still)
+        _pending_closes[:] = still
 
     def _worker(self, session: _Session) -> None:
         with _DEVICE_GATE:
@@ -328,8 +326,7 @@ class ChordPlayer:
         except Exception:
             result = False
         if result is False:
-            with self._lock:
-                self._pending_closes.append(output)
+            _pending_closes.append(output)
 
     def _wait_until(self, session: _Session, output, target: float) -> bool:
         while True:
