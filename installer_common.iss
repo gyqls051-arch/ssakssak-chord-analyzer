@@ -72,6 +72,8 @@ var
   SsakBackupDir: String;
   SsakManifestCount: Integer;
   SsakManifest: TArrayOfString;
+  SsakLegacyExeRel, SsakLegacyDatRel, SsakLegacyAppDir, SsakBackupRootDir: String;
+  SsakLegacyArtifactsRemoved, SsakInstallFinalized, SsakInstallStarted: Boolean;
 
 const
   SSAK_MANIFEST_NAME = '.ssak-owned-files.txt';
@@ -129,6 +131,7 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssInstall then
   begin
+    SsakInstallStarted := True;
     DeleteFile(ExpandConstant('{app}\install-complete.txt'));
     Exit;
   end;
@@ -137,6 +140,7 @@ begin
   SaveStringToFile(ExpandConstant('{app}\install-complete.txt'), '{#MyAppVersion}', False);
   Log('InstallMarker: install-complete.txt written ({#MyAppVersion})');
   WriteOwnedManifest(ExpandConstant('{app}'));
+  SsakInstallFinalized := True;
   RelaunchApp();
 end;
 
@@ -381,6 +385,7 @@ begin
   SaveStringToFile(AddBackslash(Candidate) + 'README.txt', Info, False);
   Log('SsakBackupDir=' + Candidate);
   SsakBackupDir := Candidate;
+  SsakBackupRootDir := AppDir;
 end;
 
 function IsUninstallerFile(const Rel: String): Boolean;
@@ -691,41 +696,99 @@ begin
     RemoveEmptyDirs(AppDir);
 end;
 
-// 새 설치가 Inno 제거 로그를 새로 만들기 전에 옛 제거기(uninsNNN.exe/.dat)를 지운다.
-// 옛 [Files] 기록이 새 제거기에 승계되어 바뀐 파일을 지우는 것을 막는다. 지우지 못하면 설치를 멈춘다.
-function RemoveLegacyUninstallArtifacts(const AppDir: String): String;
+function IsLegacyUninstallName(const Name: String): Boolean;
 var
-  R: TFindRec;
-  Low, Full: String;
+  Low: String;
+  I: Integer;
+begin
+  Low := LowerCase(Name);
+  Result := (Length(Low) = 12) and (Copy(Low, 1, 5) = 'unins') and (Low[9] = '.')
+    and ((Copy(Low, 10, 3) = 'exe') or (Copy(Low, 10, 3) = 'dat'));
+  if Result then
+    for I := 6 to 8 do
+      if (Low[I] < '0') or (Low[I] > '9') then
+        Result := False;
+end;
+
+function ExtractCommandExe(const Command: String): String;
+var
+  S: String;
+  I: Integer;
 begin
   Result := '';
-  if not FindFirst(AddBackslash(AppDir) + 'unins*.*', R) then
+  S := Trim(Command);
+  if S = '' then
+    Exit;
+  if S[1] = '"' then
+  begin
+    for I := 2 to Length(S) do
+      if S[I] = '"' then
+      begin
+        Result := Copy(S, 2, I - 2);
+        Exit;
+      end;
+  end
+  else
+  begin
+    for I := 1 to Length(S) do
+      if S[I] = ' ' then
+      begin
+        Result := Copy(S, 1, I - 1);
+        Exit;
+      end;
+    Result := S;
+  end;
+end;
+
+procedure RestoreLegacyUninstallArtifacts;
+var
+  AppDir, ExeFull, DatFull, BExe, BDat: String;
+begin
+  if not SsakLegacyArtifactsRemoved then
+    Exit;
+  AppDir := SsakLegacyAppDir;
+  ExeFull := AddBackslash(AppDir) + SsakLegacyExeRel;
+  DatFull := AddBackslash(AppDir) + SsakLegacyDatRel;
+  BExe := AddBackslash(AddBackslash(SsakBackupDir) + 'files') + SsakLegacyExeRel;
+  BDat := AddBackslash(AddBackslash(SsakBackupDir) + 'files') + SsakLegacyDatRel;
+  if FileExists(BExe) and FileExists(BDat) and (not PathChainHasReparse(AppDir)) then
+  begin
+    if FileExists(ExeFull) then DeleteFile(ExeFull);
+    if FileExists(DatFull) then DeleteFile(DatFull);
+    if FileCopy(BExe, ExeFull, False) and FileCopy(BDat, DatFull, False) then
+    begin
+      Log('Legacy uninstall pair restored after incomplete setup');
+      SsakLegacyArtifactsRemoved := False;
+      Exit;
+    end;
+  end;
+  Log('Legacy uninstall pair restore failed; backup remains at ' + SsakBackupDir);
+end;
+
+procedure RestoreBackupFilesBestEffort(const Src, Dst: String);
+var
+  R: TFindRec;
+  S, D: String;
+begin
+  if not FindFirst(AddBackslash(Src) + '*', R) then
     Exit;
   try
     repeat
       if (R.Name <> '.') and (R.Name <> '..') then
       begin
-        Low := LowerCase(R.Name);
-        if (Length(Low) = 12) and (Copy(Low, 1, 5) = 'unins') and (Low[9] = '.')
-          and (Low[6] >= '0') and (Low[6] <= '9') and (Low[7] >= '0') and (Low[7] <= '9')
-          and (Low[8] >= '0') and (Low[8] <= '9')
-          and ((Copy(Low, 10, 3) = 'exe') or (Copy(Low, 10, 3) = 'dat')) then
+        S := AddBackslash(Src) + R.Name;
+        D := AddBackslash(Dst) + R.Name;
+        if (R.Attributes and FILE_ATTRIBUTE_REPARSE_POINT) <> 0 then
+          Continue;
+        if (R.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
         begin
-          Full := AddBackslash(AppDir) + R.Name;
-          if PathChainHasReparse(Full) then
-          begin
-            Result := '이전 제거 프로그램 파일에 링크가 있어 설치를 멈췄습니다. 지원 안내를 확인해 주세요.';
-            Exit;
-          end;
-          if ((R.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0) and FileExists(Full) then
-          begin
-            DeleteFile(Full);
-            if FileExists(Full) then
-            begin
-              Result := '이전 제거 프로그램을 정리하지 못해 설치를 멈췄습니다. 실행 중인 제거 프로그램이나 백신을 확인해 주세요.';
-              Exit;
-            end;
-          end;
+          ForceDirectories(D);
+          RestoreBackupFilesBestEffort(S, D);
+        end
+        else if FileExists(S) then
+        begin
+          if not FileCopy(S, D, False) then
+            Log('Backup restore failed for ' + D);
         end;
       end;
     until not FindNext(R);
@@ -734,9 +797,118 @@ begin
   end;
 end;
 
-// 설치 폴더가 비어 있거나 이 앱이 먼저 설치한 폴더일 때만 허용한다.
-// 다른 파일이 있는 폴더에는 설치하지 않고, 링크(정션)는 따라가지 않는다.
-// 덮어쓰기 전 기존 파일은 백업하고, 제거는 해시가 일치하는 소유 파일만 지운다.
+procedure DeinitializeSetup();
+begin
+  if not SsakInstallFinalized then
+  begin
+    if SsakInstallStarted and (SsakBackupDir <> '') and (SsakBackupRootDir <> '') then
+      RestoreBackupFilesBestEffort(AddBackslash(SsakBackupDir) + 'files', SsakBackupRootDir);
+    if SsakLegacyArtifactsRemoved then
+      RestoreLegacyUninstallArtifacts;
+  end;
+end;
+
+// 기존 설치의 제거 프로그램은 이름만으로 지우지 않는다. 이 앱의 HKCU 제거 등록이 가리키는
+// uninsNNN.exe와 같은 이름의 .dat가 한 쌍으로 있고, 폴더에 다른 unins 파일이 없을 때만
+// 백업 확인 뒤 지운다. 불명확하면 원본을 보존하고 설치를 멈춘다. 지운 뒤 실패하면 되돌린다.
+function RemoveLegacyUninstallArtifacts(const AppDir: String): String;
+var
+  R: TFindRec;
+  Key, Value, ExePath, ExeName, DatName, ExeFull, DatFull, BExe, BDat, LowName: String;
+  ExeCount, DatCount: Integer;
+begin
+  Result := '';
+  SsakLegacyArtifactsRemoved := False;
+  SsakLegacyExeRel := '';
+  SsakLegacyDatRel := '';
+  ExeCount := 0;
+  DatCount := 0;
+  if FindFirst(AddBackslash(AppDir) + 'unins*.*', R) then
+  begin
+    try
+      repeat
+        if (R.Name <> '.') and (R.Name <> '..') and ((R.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0)
+          and IsLegacyUninstallName(R.Name) then
+        begin
+          LowName := LowerCase(R.Name);
+          if Copy(LowName, 10, 3) = 'exe' then
+            Inc(ExeCount)
+          else
+            Inc(DatCount);
+        end;
+      until not FindNext(R);
+    finally
+      FindClose(R);
+    end;
+  end;
+  if (ExeCount = 0) and (DatCount = 0) then
+    Exit;
+
+  Key := UninstallRegistryKey;
+  Value := '';
+  if not RegQueryStringValue(HKEY_CURRENT_USER, Key, 'UninstallString', Value) or (Trim(Value) = '') then
+    Value := '';
+  if Value = '' then
+  begin
+    if not RegQueryStringValue(HKEY_CURRENT_USER, Key, 'QuietUninstallString', Value) then
+      Value := '';
+  end;
+  if Trim(Value) = '' then
+  begin
+    Result := '기존 제거 프로그램의 출처를 확인하지 못해 설치를 멈췄습니다. 기존 파일은 그대로 두었습니다. 지원 안내를 확인해 주세요.';
+    Exit;
+  end;
+  ExePath := ExtractCommandExe(Value);
+  ExeName := ExtractFileName(ExePath);
+  if (ExePath = '') or (not IsLegacyUninstallName(ExeName)) or (LowerCase(ExtractFileExt(ExeName)) <> '.exe')
+    or (not PathSame(NormalizedDir(ExtractFileDir(ExePath)), NormalizedDir(AppDir))) then
+  begin
+    Result := '기존 제거 프로그램의 출처를 확인하지 못해 설치를 멈췄습니다. 기존 파일은 그대로 두었습니다. 지원 안내를 확인해 주세요.';
+    Exit;
+  end;
+  DatName := Copy(ExeName, 1, Length(ExeName) - 4) + '.dat';
+  ExeFull := AddBackslash(AppDir) + ExeName;
+  DatFull := AddBackslash(AppDir) + DatName;
+  if (ExeCount <> 1) or (DatCount <> 1) or (not FileExists(ExeFull)) or (not FileExists(DatFull)) then
+  begin
+    Result := '설치 폴더에 출처를 확인할 수 없는 제거 프로그램 파일이 있어 설치를 멈췄습니다. 기존 파일은 그대로 두었습니다. 지원 안내를 확인해 주세요.';
+    Exit;
+  end;
+  if PathChainHasReparse(ExeFull) or PathChainHasReparse(DatFull) then
+  begin
+    Result := '기존 제거 프로그램 경로에 링크가 있어 설치를 멈췄습니다. 기존 파일은 그대로 두었습니다.';
+    Exit;
+  end;
+  if SsakBackupDir = '' then
+  begin
+    Result := '기존 제거 프로그램을 백업하지 못해 설치를 멈췄습니다. 기존 파일은 그대로 두었습니다.';
+    Exit;
+  end;
+  BExe := AddBackslash(AddBackslash(SsakBackupDir) + 'files') + ExeName;
+  BDat := AddBackslash(AddBackslash(SsakBackupDir) + 'files') + DatName;
+  if (not FileExists(BExe)) or (not FileExists(BDat)) then
+  begin
+    Result := '기존 제거 프로그램 백업을 확인하지 못해 설치를 멈췄습니다. 기존 파일은 그대로 두었습니다.';
+    Exit;
+  end;
+  SsakLegacyExeRel := ExeName;
+  SsakLegacyDatRel := DatName;
+  SsakLegacyAppDir := AppDir;
+  if (not DeleteFile(DatFull)) or FileExists(DatFull) then
+  begin
+    Result := '기존 제거 로그를 정리하지 못해 설치를 멈췄습니다. 기존 제거 프로그램은 그대로 두었습니다.';
+    Exit;
+  end;
+  if (not DeleteFile(ExeFull)) or FileExists(ExeFull) then
+  begin
+    if not FileCopy(BDat, DatFull, False) then
+      Log('Rollback of legacy uninstall log failed');
+    Result := '기존 제거 프로그램을 정리하지 못해 설치를 멈췄습니다. 기존 제거 프로그램은 그대로 두었습니다.';
+    Exit;
+  end;
+  SsakLegacyArtifactsRemoved := True;
+end;
+
 function CheckInstallDir(const Dir: String): String;
 begin
   Result := '';
