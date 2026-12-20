@@ -155,7 +155,7 @@ class InstallerTest(unittest.TestCase):
         self.assertIn("CloseMainWindow()", code)
         self.assertIn("WaitForExit(20000)", code)
         self.assertIn("Launched := RunCloseScript(AppDir, ResultCode);", code)
-        self.assertIn("if Launched and (ResultCode = 0) then", code)
+        self.assertIn("if not (Launched and (ResultCode = 0)) then", code)
         self.assertIn("if Launched and (ResultCode = 2) then", code)
         self.assertIn("앱을 닫은 뒤 다시 설치해 주세요.", code)
         self.assertIn("Flags: nowait postinstall skipifsilent", full_text())
@@ -316,6 +316,9 @@ class InstallerTest(unittest.TestCase):
         self.assertNotIn("SweepStale", text)
         self.assertNotIn("DelTree", text)
         self.assertIn("GetSHA256OfFile(", common_text())
+        self.assertIn("SSAK_PACKAGE_LIST_NAME", common_text())
+        self.assertIn("SaveStringsToUTF8File", common_text())
+        self.assertNotIn("ScanOwnedFiles", common_text())
         self.assertIn("PathChainHasReparse", common_text())
         import update_product
         self.assertEqual(update_product.INSTALL_MARKER, "install-complete.txt")
