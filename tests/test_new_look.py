@@ -141,6 +141,7 @@ class ScreenTest(TempAppTest):
         app.settings_btn.invoke()
         app.root.update()
         self.assertFalse(app.main.winfo_ismapped())
+        self.assertEqual(str(app.report_btn.cget("style")), "Line.TButton")
         for w in (app.auto_update_check, app.update_btn, app.clear_suppression_btn, app.settings_close_btn,
                   app.storage_warning, app.report_btn):
             self.assertTrue(w.winfo_ismapped())

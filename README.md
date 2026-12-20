@@ -42,6 +42,7 @@ mp3/wav(및 flac/ogg) 파일을 분석해서 **코드 진행**과 **조성(키)*
 **이 버전 건너뛰기**를 선택할 수 있습니다. 인터넷이 없어도 분석 기능은 그대로 동작합니다.
 디지털 서명이 없는 실행 파일은 자동 설치하지 않고, 이유와 함께
 [공식 릴리스 페이지](https://github.com/gyqls051-arch/ssakssak-chord-analyzer/releases/latest)를 여는 버튼을 보여 줍니다.
+수동으로 받을 때는 **설치판**이면 `SsakSsakChordAnalyzer-Setup.exe`(설치 폴더와 제거 목록까지 갱신), **무설치판**이면 `SsakSsakChordAnalyzer.exe`를 받아 주세요.
 받은 파일은 같은 페이지의 `SHA256SUMS.txt`로 확인할 수 있습니다.
 
 ### 문제 보내기
