@@ -118,14 +118,33 @@ class UpdateController:
         return self.busy_reason() or ""
 
     def start(self, latest: str) -> str:
-        """받기를 시작한다. 시작하지 못하면 이유 글을, 시작했으면 빈 글을 돌려준다."""
+        """받기를 시작한다. 시작하지 못하면 이유 글을, 시작했으면(또는 조용히 다시 확인한 뒤 이어 가는 중이면) 빈 글을 돌려준다.
+
+        안내가 뜬 지 오래돼 서명 확인 결과가 만료됐으면 '준비되지 않았어요'로 끝내지 않고, 서명된 목록을 한 번 조용히 다시 확인한 뒤 이어서 받는다.
+        다시 확인해도 서명 확인 강도는 그대로다(받기 · 설치 전에 목록 서명 · 크기 · SHA256 을 다시 확인한다)."""
         reason = self.refuse_reason()
         if reason:
             return reason
-        if not self.usable_for(latest):
+        if not bool(latest) or not in_app_update_available():
             return pu.FRIENDLY["no_channel"]
-        self.session.start(latest)
+        known = self.signed_result(latest)
+        if known is True:
+            self.session.start(latest)
+            return ""
+        if known is False:
+            return pu.FRIENDLY["no_channel"]  # 방금(1분 안) 확인했는데 서명된 목록이 이 버전을 가리키지 않았다
+        self.probe(latest, lambda: self._start_after_probe(latest))
         return ""
+
+    def _start_after_probe(self, latest: str) -> None:
+        """조용한 다시 확인이 끝난 뒤(화면 스레드). 이어서 받거나, 못 하면 이유를 화면에 알린다."""
+        reason = self.refuse_reason()  # 확인하는 사이에 앱이 일하기 시작했을 수 있다
+        if not reason and self.signed_result(latest) is not True:
+            reason = pu.FRIENDLY["no_channel"]
+        if reason:
+            self.listener("failed", {"code": "recheck", "message": reason})
+            return
+        self.session.start(latest)
 
     def cancel(self) -> None:
         if self._session is not None:
