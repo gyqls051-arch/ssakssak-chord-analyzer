@@ -419,11 +419,11 @@ class KillswitchPriorityTest(TempAppTest):
         return app, checks[0]["on_result"]
 
     def test_pending_stop_notice_survives_later_results(self):
-        for later in (self.ERROR, {"kind": "uptodate", "_manual": True}, {"kind": "install_ready"},
+        for later in (self.ERROR, {"kind": "uptodate", "_manual": True}, {"kind": "force_update", "latest": "9.0.1"},
                       {"kind": "new_version", "latest": "9.0.0", "_manual": True}):
             with self.subTest(later["kind"]):
                 app, safety = self.safety_app()
-                app._update_client = mock.Mock()
+                app._update = mock.Mock()
                 app.running = True
                 safety(dict(self.STOP))
                 app._drain_queues()
@@ -433,7 +433,7 @@ class KillswitchPriorityTest(TempAppTest):
                 app._show_pending_update()
                 app.dialog.assert_called_once()
                 self.assertEqual(app.dialog.call_args.args[0], "사용 중지 안내")
-                app._update_client.begin.assert_not_called()
+                app._update.start.assert_not_called()
                 _close_app(app)
 
     def test_later_failure_never_says_the_app_is_fine_to_use(self):

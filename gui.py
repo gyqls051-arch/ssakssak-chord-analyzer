@@ -36,7 +36,8 @@ import analyze
 import report_link
 import ssak_update
 import ui_kit
-from ssak_installer import Client as UpdateClient, Config as UpdateConfig
+import update_product
+from update_controller import UpdateController, in_app_update_available
 from ui_kit import ScrolledText
 from version import APP_VERSION
 
@@ -160,8 +161,12 @@ def open_folder(path: str) -> bool:
 class SingleInstance:
     """프로세스가 끝나면 OS가 잠금을 풀어 주므로 강제 종료 뒤에도 다시 켤 수 있다."""
 
-    def __init__(self, name: str = "SsakSsakChordAnalyzer.SingleInstance"):
-        self.name = name
+    # installer.iss 의 MyAppMutex(Local\ 뒤의 이름)와 같아야 한다(앱 안 업데이트 때 설치 프로그램이 앱이 끝나기를 기다린다).
+    # SSAK_CHORD_INSTANCE_NAME 은 시험용: 실제로 쓰는 앱 창을 건드리지 않고 설치·다시 켜기를 시험할 때만 다른 이름을 준다.
+    DEFAULT_NAME = "SsakSsakChordAnalyzer.SingleInstance"
+
+    def __init__(self, name: str = ""):
+        self.name = name or os.environ.get("SSAK_CHORD_INSTANCE_NAME", "").strip() or self.DEFAULT_NAME
         self._handle = None
 
     def acquire(self) -> bool:
@@ -230,65 +235,7 @@ def default_config_dir() -> pathlib.Path:
     return root / "SsakSsakChordAnalyzer"
 
 
-INSTALLER_APP_ID = "{E5C2A9F1-3B7D-4C8E-9A16-2D7F4B8C1E63}"
-UNINSTALL_REGISTRY_KEY = (
-    "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" + INSTALLER_APP_ID + "_is1"
-)
-
-
-def _normalize_dir(path) -> str:
-    return os.path.normcase(os.path.normpath(os.path.abspath(str(path))))
-
-
-def _uninstall_dir_from_value(value: str) -> str:
-    text = (value or "").strip()
-    if text.startswith('"'):
-        end = text.find('"', 1)
-        text = text[1:end] if end > 1 else ""
-    return os.path.dirname(text) if text else ""
-
-
-def _installed_dirs_from_registry() -> list:
-    """이 앱 AppId 의 제거 등록(HKCU)이 가리키는 설치 폴더. 읽지 못하면 빈 목록."""
-    if sys.platform != "win32":
-        return []
-    import winreg
-    dirs = []
-    views = (getattr(winreg, "KEY_WOW64_64KEY", 0), getattr(winreg, "KEY_WOW64_32KEY", 0))
-    for view in views:
-        try:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, UNINSTALL_REGISTRY_KEY, 0,
-                                winreg.KEY_READ | view) as key:
-                for name in ("InstallLocation", "UninstallString"):
-                    try:
-                        value, _ = winreg.QueryValueEx(key, name)
-                    except OSError:
-                        continue
-                    if not isinstance(value, str) or not value.strip():
-                        continue
-                    dirs.append(value if name == "InstallLocation" else _uninstall_dir_from_value(value))
-        except OSError:
-            continue
-    return [d for d in dirs if d]
-
-
-def is_installed_build(executable=None) -> bool:
-    """이 앱 AppId 의 제거 등록이 가리키는 설치 폴더에 있는 실행 파일인지 확인한다."""
-    if not getattr(sys, "frozen", False):
-        return False
-    exe = pathlib.Path(executable or sys.executable)
-    exe_dir = _normalize_dir(exe.parent)
-    return any(_normalize_dir(d) == exe_dir for d in _installed_dirs_from_registry())
-
-
-def update_config(installed=None) -> UpdateConfig:
-    """설치판은 설치 파일(Setup)로, 무설치판은 실행 파일(exe)로 업데이트한다."""
-    if installed is None:
-        installed = is_installed_build()
-    if installed:
-        return UpdateConfig("ssakssak-chord-analyzer", "SsakSsakChordAnalyzer-Setup.exe", "inno",
-                            ui_kit.APP_NAME, target_name="SsakSsakChordAnalyzer.exe")
-    return UpdateConfig("ssakssak-chord-analyzer", "SsakSsakChordAnalyzer.exe", "portable", ui_kit.APP_NAME)
+INSTALLER_APP_ID = "{E5C2A9F1-3B7D-4C8E-9A16-2D7F4B8C1E63}"  # installer.iss 의 MyAppId 와 같은 값(앞의 {{ 는 Inno 표기)
 
 
 def _is_link_or_reparse(path: pathlib.Path) -> bool:
@@ -1352,13 +1299,18 @@ class App:
         self._fit_window()
 
         self._update_results = queue.Queue()
+        self._ui_calls = queue.Queue()  # 일하는 스레드가 화면 스레드에서 부를 함수(앱 안 업데이트). tkinter 는 다른 스레드에서 after() 를 부르면 안 된다
         self._update_installing = False
         self._update_requested = False  # 사용자가 직접 눌렀을 때만 "최신/연결 실패"를 알린다
         self._pending_update = None     # 작업 중에 온 안내는 끝난 뒤에 보여 준다
-        self._update_config = update_config()
-        self._update_client = UpdateClient(
-            self._update_config, APP_VERSION, self._update_results.put)
-        self._update_client.recover()
+        # 앱 안 업데이트: 설치판 + 공개키가 있을 때만 켜진다(update_controller.py). 아니면 지금처럼 공식 릴리스 페이지만 연다.
+        self._update = UpdateController(
+            APP_VERSION, self._config_dir / "updates" / "publisher", self._ui_calls.put,
+            busy_reason=self._update_busy_reason)
+        self._update.listener = self._on_update_flow_state
+        self._update.precheck = self._save_for_update
+        self._update_target = ""  # 지금 받고 있거나 설치하려는 버전
+        self._announce_update_outcome()
         self._start_update_check(manual=False)
 
         self._refresh_recent_combo()
@@ -2233,7 +2185,7 @@ class App:
 
             btn = None
             names = [label for label, _ in buttons]
-            main_label = self.INSTALL_LABEL if self.INSTALL_LABEL in names else names[0]
+            main_label = next((n for n in (self.INSTALL_LABEL, self.UPDATE_LABEL) if n in names), names[0])
             for label, callback in reversed(buttons):
                 btn = ttk.Button(row, text=label, command=lambda cb=callback: close(cb),
                                  style="Primary.TButton" if label == main_label else "Line.TButton")
@@ -2376,7 +2328,7 @@ class App:
 
     def quit(self):
         self._cancel.set()
-        self._update_client.cancel()  # 받아 둔 업데이트 파일 정리
+        self._update.cancel()  # 받아 둔 업데이트 파일 정리
         self._cleanup_resources()
         self._closed = True
         if getattr(self, "_dialog_queue", None):
@@ -2492,6 +2444,12 @@ class App:
             self._on_update_result(self._update_results.get_nowait())
         except queue.Empty:
             pass
+        while not self._closed:
+            try:
+                call = self._ui_calls.get_nowait()
+            except queue.Empty:
+                break
+            call()
         while not self._closed:
             try:
                 item = self.q.get_nowait()
@@ -2736,7 +2694,6 @@ class App:
                 APP_VERSION,
                 VERSION_INFO_URL,
                 lambda d: self._update_results.put({**d, "_manual": True}),
-                client=self._update_client,
                 prefs=prefs,
                 manual=True,
             )
@@ -2749,7 +2706,6 @@ class App:
                 APP_VERSION,
                 VERSION_INFO_URL,
                 lambda d: self._update_results.put({**d, "_manual": False, "_safety_only": True}),
-                client=None,
                 manual=True,
             )
             return
@@ -2759,7 +2715,6 @@ class App:
             APP_VERSION,
             VERSION_INFO_URL,
             lambda d: self._update_results.put({**d, "_manual": False}),
-            client=self._update_client,
             prefs=prefs,
             manual=False,
         )
@@ -2796,11 +2751,11 @@ class App:
         self.status_var.set(message)
 
     def _snooze_and_cancel_update(self):
-        self._update_client.cancel()
+        self._update.cancel()
         self._snooze_updates()
 
     def _skip_and_cancel_update(self, version: str):
-        self._update_client.cancel()
+        self._update.cancel()
         self._skip_update_version(version)
 
     def _show_pending_update(self):
@@ -2818,20 +2773,10 @@ class App:
         if safety_only and kind != "killswitch":
             return
 
-        if kind == "install_started":
-            self._cleanup_resources()
-            self._closed = True
-            self.root.destroy()
-            return
-        if kind == "install_error":
-            self._update_installing = False
-
         if kind == "killswitch":
             self._killswitch = d
         elif (self._pending_update or {}).get("kind") == "killswitch":
             # 아직 보여 주지 못한 사용 중지 안내를 다른 결과가 덮지 않게 한다
-            if kind == "install_ready":
-                self._update_client.cancel()
             self._update_requested = False
             self.update_btn.config(state="normal")
             return
@@ -2853,40 +2798,22 @@ class App:
 
         if kind in ("new_version", "force_update"):
             self._last_update_info = dict(d)
-            started = self._update_client.begin(d.get("latest", ""), release_tag=d.get("release_tag") or None,
-                                                sha256=d.get("sha256") or None)
-            if started:
-                self.update_btn.config(state="disabled")
-                self.status_var.set(f"{d.get('message', '')} 설치 파일을 확인하는 중…".strip())
-        elif kind == "install_ready":
-            info = getattr(self, "_last_update_info", None) or {}
-            body_parts = []
-            if info.get("latest"):
-                body_parts.append(f"버전: {APP_VERSION} → {info['latest']}")
-            if info.get("release_notes"):
-                body_parts.append("달라진 점:\n" + str(info["release_notes"]))
-            body_parts.append(
-                "공식 배포 파일인지 확인을 마쳤습니다. 앱이 닫혔다가 새 버전으로 다시 열립니다.\n"
-                "최근 분석 결과와 설정은 자동으로 유지됩니다."
-            )
-            buttons = [("나중에", self._update_client.cancel)]
-            if info.get("latest") and not info.get("required"):
-                buttons.append(("7일 동안 안 보기", self._snooze_and_cancel_update))
-                buttons.append(("이 버전 건너뛰기", lambda v=str(info["latest"]): self._skip_and_cancel_update(v)))
-            buttons.append((self.INSTALL_LABEL, self._install_update))
-            self.dialog("업데이트 준비 완료", "새 버전으로 업데이트할까요?",
-                        "\n\n".join(body_parts),
-                        buttons,
-                        on_close=self._update_client.cancel)
+            latest = str(d.get("latest") or "")
+            if latest and in_app_update_available() and self._update.signed_result(latest) is None:
+                # 서명된 목록이 이 버전을 가리키는지 먼저 조용히 본다. 만료·파일 없음이면 처음부터 '공식 릴리스 페이지 열기'로 안내한다.
+                self._update.probe(latest, lambda r=dict(d): self._on_update_result(r))
+                return
+            if self._update.usable_for(latest):
+                self._offer_update(d)
+            else:
+                heading = f"새 버전(v{latest})이 있습니다" if latest else "새 버전 확인이 필요합니다"
+                self._manual_dialog("새 버전 안내", heading, d, manual=requested)
         elif kind == "manual_update":
             latest = d.get("latest")
             heading = f"새 버전(v{latest})이 있습니다" if latest else "새 버전 확인이 필요합니다"
             self._manual_dialog("새 버전 안내", heading, d, manual=requested)
         elif kind == "killswitch":
             self._manual_dialog("사용 중지 안내", "이 버전은 사용을 멈춰 주세요", d, manual=requested)
-        elif kind == "install_error":
-            self._manual_dialog("업데이트 보류", "업데이트를 설치하지 못했습니다", d,
-                                note=self._failure_note(), retry=True, manual=requested)
         elif kind == "error" and requested:  # 시작할 때의 연결 실패는 조용히 넘어간다 (오프라인 사용)
             self._manual_dialog("업데이트 확인 실패", "업데이트를 확인하지 못했습니다", d,
                                 note=self._failure_note(), retry=True, manual=requested)
@@ -2895,12 +2822,11 @@ class App:
 
     def _update_file_hint(self) -> str:
         """수동 안내에서 지금 쓰는 판에 맞는 받을 파일을 알려 준다."""
-        config = getattr(self, "_update_config", None)
-        if getattr(config, "mode", "") == "inno":
+        if update_product.install_kind() == "installed":
             return ("설치판을 쓰고 계십니다. 공식 릴리스 페이지에서 SsakSsakChordAnalyzer-Setup.exe "
                     "파일을 받아 실행해 주세요.")
-        return ("무설치판을 쓰고 계십니다. 공식 릴리스 페이지에서 SsakSsakChordAnalyzer.exe "
-                "파일을 받아 기존 파일과 바꿔 주세요.")
+        return ("무설치판을 쓰고 계십니다. 공식 릴리스 페이지에서 SsakSsakChordAnalyzer-Portable.zip "
+                "파일을 받아 압축을 풀어 바꿔 주세요.")
 
     def _failure_note(self) -> str:
         if self._killswitch is None:
@@ -2949,13 +2875,156 @@ class App:
         buttons.append(("닫기", None))
         self.dialog(title, heading, "\n\n".join(parts), buttons)
 
-    def _install_update(self):
-        if self.busy:
-            self._update_client.cancel()
+    # --- 앱 안 업데이트 (설치판 + 서명된 목록이 이 버전을 가리킬 때만) ---
+
+    UPDATE_LABEL = "지금 업데이트"
+
+    def _update_busy_reason(self) -> str:
+        """분석하거나 저장하는 동안에는 받기도 설치도 시작하지 않는다. 이유와 다음에 할 일을 한 문장으로 돌려준다."""
+        if self.running:
+            return "분석하는 중이라 업데이트를 시작하지 않았어요. 분석이 끝난 뒤에 다시 눌러 주세요."
+        if self.exporting:
+            return "파일을 저장하는 중이라 업데이트를 시작하지 않았어요. 저장이 끝난 뒤에 다시 눌러 주세요."
+        worker = getattr(self, "_recent_save_worker", None)
+        if worker is not None and worker.is_alive():
+            return "분석 결과를 저장하는 중이라 업데이트를 시작하지 않았어요. 잠시 뒤에 다시 눌러 주세요."
+        return ""
+
+    def _save_for_update(self) -> bool:
+        """설치 프로그램을 띄우기 전에 창 위치와 앱 설정을 저장한다. 저장하지 못하면 False (업데이트를 멈추고 앱을 켜 둔다)."""
+        try:
+            self._capture_window_geometry()
+            if getattr(self, "sevenths_var", None) is not None:
+                self._state["use_sevenths"] = bool(self.sevenths_var.get())
+        except tk.TclError:
+            pass
+        return bool(self._save_state())
+
+    def _show_update_refused(self, reason: str):
+        self.status_var.set(reason)
+        self.dialog("업데이트를 시작하지 않았어요", "지금은 업데이트할 수 없어요", reason, [("확인", None)])
+
+    def _offer_update(self, d):
+        """새 버전 안내 + '지금 업데이트' (설치판 · 서명 확인됨)."""
+        latest = str(d.get("latest") or "")
+        parts = [f"버전: {APP_VERSION} → {latest}"]
+        if d.get("release_notes"):
+            parts.append("달라진 점:\n" + str(d["release_notes"]))
+        parts.append("새 설치 파일을 받아 게시자 서명을 확인한 뒤 설치합니다. 설치하는 동안 앱이 닫혔다가 다시 열려요. "
+                     "최근 분석 결과와 설정은 그대로예요.")
+        buttons = [("나중에", None)]
+        if latest and not d.get("required"):
+            buttons.append(("7일 동안 안 보기", self._snooze_updates))
+            buttons.append(("이 버전 건너뛰기", lambda v=latest: self._skip_update_version(v)))
+        buttons.append((self.UPDATE_LABEL, lambda v=latest: self._begin_update(v)))
+        self.status_var.set(f"새 버전(v{latest})이 있어요")
+        self.dialog("새 버전 안내", f"새 버전(v{latest})이 있습니다", "\n\n".join(parts), buttons)
+
+    def _begin_update(self, latest: str):
+        reason = self._update.start(latest)
+        if reason:
+            self._show_update_refused(reason)
             return
-        self._update_installing = self._update_client.install()
-        if self._update_installing:
-            self.status_var.set("업데이트를 적용하는 중입니다…")
+        self._update_target = latest
+        self.update_btn.config(state="disabled")
+        self.status_var.set(f"v{latest} 업데이트 파일을 확인하는 중…")
+
+    def _on_update_flow_state(self, state: str, info: dict):
+        if self._closed:
+            return
+        label = f"v{self._update_target}" if self._update_target else "새 버전"
+        if state == "checking":
+            self.status_var.set(f"{label} 업데이트 파일을 확인하는 중…")
+        elif state == "downloading":
+            total = int(info.get("total") or 0)
+            pct = int(int(info.get("done") or 0) * 100 / total) if total > 0 else 0
+            self.status_var.set(f"{label} 내려받는 중 {pct}%  (내려받는 동안에는 앱을 그대로 쓸 수 있어요)")
+        elif state == "ready":
+            self.update_btn.config(state="normal")
+            self._show_ready_dialog(info)
+        elif state == "installing":
+            self._update_installing = True
+            self.status_var.set("설치 프로그램을 여는 중입니다…")
+        elif state == "handed_off":
+            # 설치 프로그램이 떠 있는 것을 확인했다. 설정은 설치 전에 저장했으므로 확인창 없이 닫는다.
+            self._cleanup_resources()
+            self._closed = True
+            self.root.destroy()
+        elif state == "cancelled":
+            self.update_btn.config(state="normal")
+            self.status_var.set("업데이트를 취소했어요")
+        elif state == "failed":
+            self._update_installing = False
+            self.update_btn.config(state="normal")
+            code = str(info.get("code") or "unknown")
+            if code == "changed":
+                self._update.forget_signed()
+                self.check_updates()
+                return
+            url = (self._last_update_info or {}).get("manual_url") or ""
+            message = str(info.get("message") or "업데이트를 마치지 못했어요.")
+            self._manual_dialog("업데이트 보류", "업데이트를 설치하지 못했습니다",
+                                {"message": message, "manual_url": url, "kind": "install_error"},
+                                note=self._failure_note(), retry=True)
+
+    def _show_ready_dialog(self, info):
+        d = getattr(self, "_last_update_info", None) or {}
+        parts = []
+        if d.get("latest"):
+            parts.append(f"버전: {APP_VERSION} → {d['latest']}")
+        if d.get("release_notes"):
+            parts.append("달라진 점:\n" + str(d["release_notes"]))
+        parts.append(str(info.get("blocked") or "공식 배포 파일인지 확인을 마쳤습니다. 앱이 닫혔다가 새 버전으로 다시 열립니다.\n"
+                         "최근 분석 결과와 설정은 자동으로 유지됩니다."))
+        buttons = [("나중에", self._update.cancel)]
+        if d.get("latest") and not d.get("required"):
+            buttons.append(("7일 동안 안 보기", self._snooze_and_cancel_update))
+            buttons.append(("이 버전 건너뛰기", lambda v=str(d["latest"]): self._skip_and_cancel_update(v)))
+        buttons.append((self.INSTALL_LABEL, self._install_update))
+        self.dialog("업데이트 준비 완료", "새 버전으로 업데이트할까요?", "\n\n".join(parts), buttons,
+                    on_close=self._update.cancel)
+
+    def _install_update(self):
+        reason = self._update.confirm_install()
+        if reason:
+            self._show_update_refused(reason)
+            # 설치를 시작하지 못했으면(분석 중 등) 받아 둔 파일은 그대로다. 안내를 닫은 뒤 같은 '업데이트 준비 완료' 창을 다시 보여 준다.
+            self._show_ready_dialog(self._update.last_info)
+            return
+        self.status_var.set("업데이트를 적용하는 중입니다…")
+
+    def _announce_update_outcome(self):
+        """지난 앱 안 업데이트 시도의 결과를 한 번 알린다(설치판일 때만, 시도 기록이 있을 때만)."""
+        outcome = self._update.announce_outcome()
+        if outcome == "done":
+            self.status_var.set(f"v{APP_VERSION}으로 업데이트했어요. 최근 분석 결과와 설정은 그대로예요.")
+        elif outcome == "unfinished":
+            version = self._update.unfinished
+            self._update_target = version
+            self.status_var.set(f"v{version} 업데이트가 끝나지 않았어요")
+            self.root.after(0, lambda: self.dialog(
+                "업데이트가 끝나지 않았어요", f"v{version} 설치가 도중에 멈췄어요",
+                "받아 둔 설치 파일로 다시 설치할 수 있어요. 설치하는 동안 앱이 닫혔다가 다시 열려요. "
+                "최근 분석 결과와 설정은 그대로예요.",
+                [("나중에", None),
+                 ("공식 릴리스 페이지 열기", lambda: self.visit(f"https://github.com/{update_product.REPOSITORY}/releases/latest")),
+                 ("다시 설치하기", self._resume_update)]))
+
+    def _resume_update(self):
+        reason = self._update.resume()
+        if reason:
+            self._show_update_refused(reason)
+            return
+        self._update_installing = True
+        self.status_var.set("설치 프로그램을 여는 중입니다…")
+        self.root.after(0, self._quit_for_update)
+
+    def _quit_for_update(self):
+        if self._closed:
+            return
+        self._cleanup_resources()
+        self._closed = True
+        self.root.destroy()
 
 
 def main():

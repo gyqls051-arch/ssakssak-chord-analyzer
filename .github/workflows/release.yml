@@ -18,8 +18,11 @@ jobs:
   build:
     name: Build and verify release files
     runs-on: windows-latest
+    # 설치 파일의 GitHub 빌드 증명(attestation)을 남기려고 id-token · attestations 만 더 준다. 릴리스 쓰기 권한은 publish 에만 있다.
     permissions:
       contents: read
+      id-token: write
+      attestations: write
     outputs:
       version: ${{ steps.ver.outputs.version }}
     env:
@@ -53,7 +56,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt -c requirements-release.txt pyinstaller==6.21.0
+          pip install -r requirements.txt -c requirements-release.txt pyinstaller==6.21.0 pytest==8.4.2
 
       - name: Run tests
         shell: pwsh
@@ -61,6 +64,8 @@ jobs:
           python test_analyze.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m unittest discover -s tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pytest tests/test_publisher_update.py tests/test_publisher_sign.py -q -p no:cacheprovider
 
       - name: Collect third-party licenses
         shell: pwsh
@@ -68,9 +73,12 @@ jobs:
 
       - name: Build exe
         run: |
-          pyinstaller --noconfirm --onefile --windowed --version-file version_info.txt --icon "assets/brand/app.ico" --add-data "assets/brand;assets/brand" --add-data "assets/ui;assets/ui" --add-data "fonts;fonts" --add-data "dist/THIRD_PARTY_LICENSES_FULL.txt;." --name "SsakSsakChordAnalyzer" `
+          pyinstaller --noconfirm --onedir --windowed --version-file version_info.txt --icon "assets/brand/app.ico" --add-data "assets/brand;assets/brand" --add-data "assets/ui;assets/ui" --add-data "fonts;fonts" --add-data "dist/THIRD_PARTY_LICENSES_FULL.txt;." --name "SsakSsakChordAnalyzer" `
             --collect-all librosa --collect-all soundfile --collect-all audioread `
             --hidden-import matplotlib.backends.backend_agg gui.py
+
+      - name: Write keep-list.txt (old files the installer may clean up)
+        run: python scripts/make_keep_list.py dist/SsakSsakChordAnalyzer
 
       - name: Install pinned Inno Setup
         shell: pwsh
@@ -98,9 +106,9 @@ jobs:
             Write-Output "::warning::Code-signing is not configured; building an unsigned manual-update release."
             "signed=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           } else {
-            ./tools/sign_release.ps1 -Artifact "dist/SsakSsakChordAnalyzer.exe" -Product "싹싹곡분석" -Version $env:RELEASE_VERSION
+            ./tools/sign_release.ps1 -Artifact "dist/SsakSsakChordAnalyzer/SsakSsakChordAnalyzer.exe" -Product "싹싹곡분석" -Version $env:RELEASE_VERSION
             "signed=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-            $sha = (Get-FileHash -LiteralPath "dist/SsakSsakChordAnalyzer.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+            $sha = (Get-FileHash -LiteralPath "dist/SsakSsakChordAnalyzer/SsakSsakChordAnalyzer.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
             "app_sha256=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           }
 
@@ -131,14 +139,25 @@ jobs:
         shell: pwsh
         run: |
           ./tools/sign_release.ps1 -Artifact "dist/SsakSsakChordAnalyzer-Setup.exe" -Product "싹싹곡분석" -Version $env:RELEASE_VERSION -VerifyOnly
-          $bundled = (Get-FileHash -LiteralPath "dist/SsakSsakChordAnalyzer.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $bundled = (Get-FileHash -LiteralPath "dist/SsakSsakChordAnalyzer/SsakSsakChordAnalyzer.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($bundled -ne $env:APP_SHA256) { throw "The signed app executable changed while building the installer" }
+
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist/SsakSsakChordAnalyzer/*" -DestinationPath "dist/SsakSsakChordAnalyzer-Portable.zip" -Force
+
+      - name: Attest Setup.exe build provenance
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/SsakSsakChordAnalyzer-Setup.exe
 
       # 서명이 파일 내용을 바꾸므로 해시는 반드시 서명 뒤에 만든다
       - name: Write SHA256SUMS
         shell: pwsh
         run: |
-          $files = "dist/SsakSsakChordAnalyzer.exe", "dist/SsakSsakChordAnalyzer-Setup.exe", "LICENSE", "THIRD_PARTY_LICENSES.md", "dist/THIRD_PARTY_LICENSES_FULL.txt", "README.md"
+          $files = "dist/SsakSsakChordAnalyzer-Portable.zip", "dist/SsakSsakChordAnalyzer-Setup.exe", "LICENSE", "THIRD_PARTY_LICENSES.md", "dist/THIRD_PARTY_LICENSES_FULL.txt", "README.md"
           $lines = foreach ($f in $files) {
             "{0}  {1}" -f (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLowerInvariant(), (Split-Path $f -Leaf)
           }
@@ -150,7 +169,7 @@ jobs:
         with:
           name: chord-build
           path: |
-            dist/SsakSsakChordAnalyzer.exe
+            dist/SsakSsakChordAnalyzer-Portable.zip
             dist/SsakSsakChordAnalyzer-Setup.exe
             dist/THIRD_PARTY_LICENSES_FULL.txt
           retention-days: 3
@@ -161,7 +180,7 @@ jobs:
         with:
           name: release-files
           path: |
-            dist/SsakSsakChordAnalyzer.exe
+            dist/SsakSsakChordAnalyzer-Portable.zip
             dist/SsakSsakChordAnalyzer-Setup.exe
             dist/SHA256SUMS.txt
             dist/THIRD_PARTY_LICENSES_FULL.txt
@@ -196,7 +215,7 @@ jobs:
             --title "싹싹곡분석 v$ver" `
             --notes-file RELEASE_NOTES.md `
             --draft `
-            "dist/SsakSsakChordAnalyzer.exe" `
+            "dist/SsakSsakChordAnalyzer-Portable.zip" `
             "dist/SsakSsakChordAnalyzer-Setup.exe" `
             "dist/SHA256SUMS.txt" `
             "LICENSE" `
