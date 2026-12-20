@@ -53,6 +53,7 @@ import time
 import urllib.request
 from dataclasses import dataclass, field
 from http.client import HTTPException
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
 __version__ = "1.2.0"
@@ -646,6 +647,13 @@ def check_for_update(
                 manual = client.preflight()
                 if manual:
                     result.update(manual)
+        except HTTPError as exc:
+            missing = exc.code in (404, 410)
+            result = UpdateDecision(
+                kind="error", reason="metadata_unpublished" if missing else "server_error",
+                message="업데이트 안내가 아직 게시되지 않았습니다. 잠시 후 다시 확인해 주세요."
+                        if missing else "업데이트 서버가 확인 요청을 처리하지 못했습니다. 잠시 후 다시 확인해 주세요.",
+            ).as_dict()
         except Exception as exc:  # 네트워크 실패는 조용히 — 오프라인도 정상 사용
             network = isinstance(exc, (OSError, HTTPException))
             result = UpdateDecision(

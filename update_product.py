@@ -18,7 +18,7 @@ ASSET_NAME = "SsakSsakChordAnalyzer-Setup.exe"  # 릴리스에 올리는 설치 
 EXE_NAME = "SsakSsakChordAnalyzer.exe"  # 설치 폴더 안의 앱 실행 파일 이름
 CHANNEL_URL = f"https://raw.githubusercontent.com/{REPOSITORY}/main/updates/stable.json"
 # 64자리 16진수 Ed25519 공개키. 비어 있으면 앱 안 업데이트 꺼짐(다운로드 페이지 열기로만 동작).
-PUBLIC_KEY = ""
+PUBLIC_KEY = "73a6b7f0a40428c9c6ec8d248b8a6abd91419cc2c1fc11f4149c6bfc6c904e55"
 # 설치 프로그램(Inno)에 넘기는 인자. 오류 창을 숨기지 않는다(/SUPPRESSMSGBOXES 없음): 파일이 잠기면 '다시 시도'를 사용자가 고른다.
 SETUP_ARGS = ("/SILENT", "/NORESTART", "/CLOSEAPPLICATIONS")
 RELAUNCH_FLAG = "/RELAUNCH={}"  # 설치가 끝나면 설치 프로그램이 앱을 다시 켜게 하는 인자({} 는 normal 또는 minimized)

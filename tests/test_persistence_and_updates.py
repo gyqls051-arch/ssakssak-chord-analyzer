@@ -202,8 +202,8 @@ class UpdateAlertPrefsTest(unittest.TestCase):
                 on_result = check.call_args.args[2]
                 on_result({
                     "kind": "manual_update",
-                    "latest": "1.0.2",
-                    "release_tag": "v1.0.2",
+                    "latest": "1.99.2",
+                    "release_tag": "v1.99.2",
                     "message": "디지털 서명이 없어 수동 안내합니다.",
                     "release_notes": "- m4a 안내 정리\n- 최근 분석 저장",
                     "manual_url": RELEASES,
@@ -212,8 +212,8 @@ class UpdateAlertPrefsTest(unittest.TestCase):
                 app._drain_queues()
                 app.dialog.assert_called_once()
                 _, heading, body, buttons = app.dialog.call_args.args
-                self.assertIn("1.0.2", heading)
-                self.assertIn(f"{gui.APP_VERSION} → 1.0.2", body)
+                self.assertIn("1.99.2", heading)
+                self.assertIn(f"{gui.APP_VERSION} → 1.99.2", body)
                 self.assertIn("최근 분석 저장", body)
                 self.assertIn("시작 시 자동 업데이트 확인이 꺼져 있습니다", body)
                 btn_map = dict(buttons)
@@ -230,7 +230,7 @@ class UpdateAlertPrefsTest(unittest.TestCase):
                 # "이 버전 건너뛰기" 클릭 → skipped_version 저장
                 btn_map["이 버전 건너뛰기"]()
                 loaded2 = ssak_update.load_alert_prefs(prefs_path)
-                self.assertEqual(loaded2.skipped_version, "1.0.2")
+                self.assertEqual(loaded2.skipped_version, "1.99.2")
             finally:
                 _close_app(app)
 
