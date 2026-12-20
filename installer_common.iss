@@ -980,6 +980,18 @@ begin
   end;
 end;
 
+procedure AddPrepareConflict(const Message: String);
+var
+  ConflictPath: String;
+begin
+  Log('Prepare conflict: ' + Message);
+  if SsakBackupDir <> '' then
+  begin
+    ConflictPath := AddBackslash(SsakBackupDir) + 'prepare-conflicts.txt';
+    SaveStringToFile(ConflictPath, Message + #13#10, True);
+  end;
+end;
+
 function ProbeReplaceable(const Path: String): Boolean;
 var
   Temp: String;
@@ -1005,7 +1017,12 @@ begin
     end;
     Sleep(100);
   end;
-  // 두 번째 이름 변경이 계속 실패하면 원본 경로에 내용을 복사해 되돌린다. 임시 이름 파일은 원본 내용 그대로다.
+  // 두 번째 이름 변경이 계속 실패한 뒤 원래 경로에 다른 파일이 들어왔을 수 있다. 덮어쓰지 않고 양쪽을 보존한다.
+  if FileExists(Path) or DirExists(Path) then
+  begin
+    AddPrepareConflict('Lock probe: another file appeared at original path; kept both: ' + Temp + ' / ' + Path);
+    Exit;
+  end;
   if FileCopy(Temp, Path, False) then
   begin
     if DeleteFile(Temp) then
@@ -1014,7 +1031,9 @@ begin
       Log('Lock probe: original restored by copy; probe copy remains temporarily: ' + Temp);
   end
   else
-    Log('Lock probe: could not restore original name: ' + Temp);
+  begin
+    AddPrepareConflict('Lock probe: could not restore original name; kept probe copy: ' + Temp);
+  end;
 end;
 
 function UndoQuarantinedDat(const DatFull, Side: String; HadDat: Boolean): Boolean;
@@ -1057,29 +1076,59 @@ begin
 end;
 
 function RestorePairFromBackup(const ExeFull, DatFull, BExe, BDat: String): Boolean;
+var
+  Dest, Backup: String;
+  I: Integer;
 begin
   Result := True;
-  if not FileCopy(BExe, ExeFull, False) then
-    Result := False;
-  if not FileCopy(BDat, DatFull, False) then
-    Result := False;
-  if Result then
+  for I := 0 to 1 do
   begin
-    try
-      Result := (LowerCase(GetSHA256OfFile(ExeFull)) = LowerCase(GetSHA256OfFile(BExe)))
-        and (LowerCase(GetSHA256OfFile(DatFull)) = LowerCase(GetSHA256OfFile(BDat)));
-    except
+    if I = 0 then
+    begin
+      Dest := ExeFull;
+      Backup := BExe;
+    end
+    else
+    begin
+      Dest := DatFull;
+      Backup := BDat;
+    end;
+    if not (FileExists(Dest) or DirExists(Dest)) then
+    begin
+      if not FileCopy(Backup, Dest, False) then
+      begin
+        AddPrepareConflict('Prepare rollback: could not restore missing file from backup: ' + Dest);
+        Result := False;
+      end;
+    end
+    else if DirExists(Dest) or PathChainHasReparse(Dest) then
+    begin
+      AddPrepareConflict('Prepare rollback: kept changed folder/link at original path: ' + Dest);
       Result := False;
+    end
+    else
+    begin
+      try
+        if LowerCase(GetSHA256OfFile(Dest)) <> LowerCase(GetSHA256OfFile(Backup)) then
+        begin
+          AddPrepareConflict('Prepare rollback: KEPT changed file; old copy remains in backup: ' + Dest);
+          Result := False;
+        end;
+      except
+        AddPrepareConflict('Prepare rollback: could not verify changed file; kept current: ' + Dest);
+        Result := False;
+      end;
     end;
   end;
   if not Result then
-    Log('Prepare rollback: could not restore legacy uninstaller pair from backup');
+    Log('Prepare rollback: could not safely restore legacy uninstaller pair from backup');
 end;
 
 function RemoveVerifiedLegacyPair(const AppDir, ExeName, DatName, BExe, BDat: String): String;
 var
-  ExeFull, DatFull: String;
+  ExeFull, DatFull, HookScript: String;
   DeleteOk: Boolean;
+  ResultCode: Integer;
 begin
   Result := '';
   ExeFull := AddBackslash(AppDir) + ExeName;
@@ -1099,6 +1148,18 @@ begin
     Result := '검증된 기존 제거 프로그램을 정리하지 못해 설치를 멈췄습니다. 기존 파일은 그대로 두었습니다.';
     Exit;
   end;
+#ifdef SSAK_TEST_AFTER_BACKUP_HOOK
+  HookScript := GetEnv('SSAK_TEST_AFTER_PAIR_EXE_DELETE_SCRIPT');
+  if HookScript <> '' then
+  begin
+    if (not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), '-NoProfile -ExecutionPolicy Bypass -File "' + HookScript + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0) then
+    begin
+      AddPrepareConflict('Pair delete test hook failed: ' + HookScript);
+      Result := '테스트 훅 실행에 실패해 설치를 멈췄습니다.';
+      Exit;
+    end;
+  end;
+#endif
   try
     if (not FileExists(DatFull)) or PathChainHasReparse(DatFull) or (not IsOurInnoDat(DatFull))
       or (LowerCase(GetSHA256OfFile(DatFull)) <> LowerCase(GetSHA256OfFile(BDat))) then
@@ -1531,17 +1592,40 @@ end;
 
 function IsInstallerUninstallerArtifact(const Path: String): Boolean;
 var
-  Name, Ext: String;
+  Name, Ext, Base, Dir, ExePath, DatPath: String;
 begin
   Result := False;
   Name := LowerCase(ExtractFileName(Path));
   if Copy(Name, 1, 5) <> 'unins' then
     Exit;
   Ext := ExtractFileExt(Name);
-  if Ext = '.dat' then
-    Result := IsOurInnoDat(Path)
-  else if Ext = '.exe' then
-    Result := IsInnoUninstallerExe(Path);
+  if (Ext <> '.exe') and (Ext <> '.dat') then
+    Exit;
+  Base := Copy(Name, 1, Length(Name) - Length(Ext));
+  Dir := ExtractFileDir(Path);
+  ExePath := AddBackslash(Dir) + Base + '.exe';
+  DatPath := AddBackslash(Dir) + Base + '.dat';
+  Result := FileExists(ExePath) and FileExists(DatPath) and (not DirExists(ExePath)) and (not DirExists(DatPath))
+    and (not PathChainHasReparse(ExePath)) and (not PathChainHasReparse(DatPath))
+    and IsInnoUninstallerExe(ExePath) and IsOurInnoDat(DatPath);
+end;
+
+function IsGeneratedReplacementUninstallerPair(const Cur, Back: String): Boolean;
+var
+  CurDat, BDat: String;
+begin
+  Result := False;
+  if not IsInstallerUninstallerArtifact(Cur) then
+    Exit;
+  CurDat := Copy(Cur, 1, Length(Cur) - 4) + '.dat';
+  BDat := Copy(Back, 1, Length(Back) - 4) + '.dat';
+  if not (FileExists(CurDat) and FileExists(BDat)) then
+    Exit;
+  try
+    Result := LowerCase(GetSHA256OfFile(CurDat)) <> LowerCase(GetSHA256OfFile(BDat));
+  except
+    Result := False;
+  end;
 end;
 
 procedure RestoreBackupFilesBestEffort(const Src, Dst, RelDir: String);
@@ -1600,11 +1684,20 @@ begin
             end;
             if CurHash = OldHash then
               Continue;
-            // 제어 파일과 새 Inno 제거기 산출물은 실패한 설치가 남긴 것이므로 백업 원본으로 되돌린다.
-            if IsInstallerControlFile(Rel) or IsInstallerUninstallerArtifact(D) then
+            // 제어 파일과, 이번 설치가 EXE·DAT 쌍 둘 다 새로 만든 것이 증명된 제거기만 되돌린다.
+            if IsInstallerControlFile(Rel) then
             begin
               if not FileCopy(S, D, False) then
-                AddRollbackConflict('Could not restore installer control/uninstaller file (write failed); old copy remains in backup: ' + Rel);
+                AddRollbackConflict('Could not restore installer control file (write failed); old copy remains in backup: ' + Rel);
+            end
+            else if IsUninstallerFile(Rel) and IsGeneratedReplacementUninstallerPair(D, S) then
+            begin
+              if not FileCopy(S, D, False) then
+                AddRollbackConflict('Could not restore installer-generated uninstaller file (write failed); old copy remains in backup: ' + Rel);
+            end
+            else if IsUninstallerFile(Rel) then
+            begin
+              AddRollbackConflict('KEPT changed existing uninstaller file; old copy remains in backup: ' + Rel);
             end
             else
             begin
@@ -1629,7 +1722,7 @@ end;
 procedure RemoveNewUninstallerArtifacts(const AppDir, BackupDir: String);
 var
   R: TFindRec;
-  Full, Rel: String;
+  Full, Rel, PairDat: String;
 begin
   if not FindFirst(AddBackslash(AppDir) + 'unins*.*', R) then
     Exit;
@@ -1642,13 +1735,27 @@ begin
         if not FileExists(AddBackslash(BackupDir) + Rel) then
         begin
           Full := AddBackslash(AppDir) + Rel;
+          if not FileExists(Full) then
+            Continue;
           if IsInstallerUninstallerArtifact(Full) then
           begin
-            if DeleteFile(Full) then
-              Log('Removed new uninstaller artifact from failed install: ' + Rel)
-            else
-              AddRollbackConflict('Could not remove new uninstaller artifact from failed install: ' + Rel);
-          end;
+            // 같은 이름의 DAT는 EXE를 처리할 때 함께 지운다.
+            if LowerCase(ExtractFileExt(Rel)) = '.exe' then
+            begin
+              PairDat := AddBackslash(AppDir) + Copy(Rel, 1, Length(Rel) - 4) + '.dat';
+              if DeleteFile(Full) then
+              begin
+                if FileExists(PairDat) and (not DeleteFile(PairDat)) then
+                  AddRollbackConflict('Could not remove paired new uninstaller data from failed install: ' + ExtractFileName(PairDat))
+                else
+                  Log('Removed new installer-owned uninstaller pair from failed install: ' + Rel);
+              end
+              else
+                AddRollbackConflict('Could not remove new uninstaller artifact from failed install: ' + Rel);
+            end;
+          end
+          else
+            AddRollbackConflict('KEPT unverified uninstaller file (not proven created by this install); old copies remain in backup: ' + Rel);
         end;
       end;
     until not FindNext(R);
