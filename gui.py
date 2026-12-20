@@ -230,6 +230,24 @@ def default_config_dir() -> pathlib.Path:
     return root / "SsakSsakChordAnalyzer"
 
 
+def is_installed_build(executable=None) -> bool:
+    """설치판(Inno)은 실행 파일 옆에 제거기(unins000.exe)가 있다. 무설치판은 없다."""
+    if not getattr(sys, "frozen", False):
+        return False
+    exe = pathlib.Path(executable or sys.executable)
+    return (exe.parent / "unins000.exe").is_file()
+
+
+def update_config(installed=None) -> UpdateConfig:
+    """설치판은 설치 파일(Setup)로, 무설치판은 실행 파일(exe)로 업데이트한다."""
+    if installed is None:
+        installed = is_installed_build()
+    if installed:
+        return UpdateConfig("ssakssak-chord-analyzer", "SsakSsakChordAnalyzer-Setup.exe", "inno",
+                            ui_kit.APP_NAME, target_name="SsakSsakChordAnalyzer.exe")
+    return UpdateConfig("ssakssak-chord-analyzer", "SsakSsakChordAnalyzer.exe", "portable", ui_kit.APP_NAME)
+
+
 def _is_link_or_reparse(path: pathlib.Path) -> bool:
     try:
         if os.path.islink(path):
@@ -1269,9 +1287,9 @@ class App:
         self._update_installing = False
         self._update_requested = False  # 사용자가 직접 눌렀을 때만 "최신/연결 실패"를 알린다
         self._pending_update = None     # 작업 중에 온 안내는 끝난 뒤에 보여 준다
+        self._update_config = update_config()
         self._update_client = UpdateClient(
-            UpdateConfig("ssakssak-chord-analyzer", "SsakSsakChordAnalyzer.exe", "portable", ui_kit.APP_NAME),
-            APP_VERSION, self._update_results.put)
+            self._update_config, APP_VERSION, self._update_results.put)
         self._update_client.recover()
         self._start_update_check(manual=False)
 
@@ -1447,7 +1465,7 @@ class App:
         ttk.Label(top, text="설정", style="H1.TLabel").pack(side="left")
         self.settings_close_btn = self._button(top, "돌아가기", self.close_settings, "Line.TButton", "back")
         self.settings_close_btn.pack(side="right")
-        self.report_btn = self._button(top, "문제 보내기", self.send_report, "Bare.TButton")
+        self.report_btn = self._button(top, "문제 보내기", self.send_report, "Line.TButton")
         self.report_btn.pack(side="right", padx=(0, px(4)))
 
         ttk.Label(self.settings_page, text="업데이트", style="H2.TLabel").pack(anchor="w", pady=(0, px(8)))
@@ -2794,6 +2812,15 @@ class App:
         elif kind == "uptodate" and requested:
             self.status_var.set(f"최신 버전입니다 (v{APP_VERSION})")
 
+    def _update_file_hint(self) -> str:
+        """수동 안내에서 지금 쓰는 판에 맞는 받을 파일을 알려 준다."""
+        config = getattr(self, "_update_config", None)
+        if getattr(config, "mode", "") == "inno":
+            return ("설치판을 쓰고 계십니다. 공식 릴리스 페이지에서 SsakSsakChordAnalyzer-Setup.exe "
+                    "파일을 받아 실행해 주세요.")
+        return ("무설치판을 쓰고 계십니다. 공식 릴리스 페이지에서 SsakSsakChordAnalyzer.exe "
+                "파일을 받아 기존 파일과 바꿔 주세요.")
+
     def _failure_note(self) -> str:
         if self._killswitch is None:
             return "현재 앱은 계속 사용할 수 있습니다."
@@ -2828,6 +2855,7 @@ class App:
                 parts.append("\n".join(hints))
         if note:
             parts.append(note)
+        parts.append(self._update_file_hint())
         buttons = []
         url = d.get("manual_url")
         if is_allowed_release_url(url):

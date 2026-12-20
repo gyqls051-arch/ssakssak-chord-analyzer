@@ -193,6 +193,21 @@ class UpdateTest(unittest.TestCase):
             dict(buttons)["공식 릴리스 페이지 열기"]()
         browser.assert_called_once_with(RELEASES)
 
+    def test_manual_guidance_names_the_file_for_installed_and_portable_builds(self):
+        for installed, expected in ((True, "SsakSsakChordAnalyzer-Setup.exe"),
+                                    (False, "SsakSsakChordAnalyzer.exe")):
+            app = make_app()
+            app._update_config = gui.update_config(installed)
+            app._on_update_result({"kind": "manual_update", "message": "m", "manual_url": RELEASES})
+            body = app.dialog.call_args.args[2]
+            self.assertIn(expected, body)
+            if installed:
+                self.assertIn("설치판을 쓰고 계십니다", body)
+                self.assertNotIn("무설치판", body)
+            else:
+                self.assertIn("무설치판을 쓰고 계십니다", body)
+                self.assertNotIn("SsakSsakChordAnalyzer-Setup.exe", body)
+
     def test_failure_offers_page_and_retry(self):
         app = make_app()
         app._update_installing = True
