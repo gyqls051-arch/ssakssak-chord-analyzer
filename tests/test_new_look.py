@@ -1,5 +1,6 @@
 """새 화면: 상태마다 보이는 것, 작은 창, 글자 대비, 실행 파일에 묶이는 것. 네트워크에 접속하지 않는다."""
 from dataclasses import fields
+import os
 from pathlib import Path
 import re
 import sys
@@ -49,8 +50,47 @@ class ScreenTest(TempAppTest):
 
     def test_window_icon_has_every_size(self):
         app = self.show()
-        ui_kit.set_window_icon(app.root)  # 작은 것 하나를 늘려 쓰면 작업 표시줄에서 눈이 흐려진다
+        # App 이 첫 창을 만들 때 스스로 앱 그림을 붙인다 (캡처·시험에서도 기본 깃털이 남지 않는다)
         self.assertEqual([i.width() for i in app.root._brand_icon], [16, 20, 24, 32, 40, 48, 64, 128, 256])
+        ui_kit.set_window_icon(app.root)
+        self.assertEqual([i.width() for i in app.root._brand_icon], [16, 20, 24, 32, 40, 48, 64, 128, 256])
+
+    def test_dialog_uses_brand_icon_and_title_bar_style(self):
+        app = self.show()
+        win = app.dialog("시험 안내", "제목", "본문", [("확인", None)])
+        self.assertIsNotNone(win)
+        self.assertTrue(win._ssak_title_bar_bound)
+        win.event_generate("<Escape>")
+        app.root.update()
+
+    def test_short_path_keeps_file_and_folder_names(self):
+        path = "C:/Users/user/AppData/Local/Temp/ssak-chord-capture-song-abc/테스트 곡.wav"
+        self.assertEqual(gui._short_path(path), "ssak-chord-capture-song-abc/테스트 곡.wav")
+        self.assertEqual(gui._short_path("C:/a.wav"), "a.wav")
+        self.assertEqual(gui._short_path(""), "")
+
+    def test_header_shows_short_path_and_tooltip_has_full_path(self):
+        app = self.show()
+        path = str(self.song("테스트 곡.wav"))
+        analyze_file(app, path)
+        app.root.update()
+        shown = app.path_label.cget("text")
+        self.assertNotIn(os.path.dirname(os.path.dirname(path)), shown)
+        self.assertTrue(shown.endswith("/테스트 곡.wav") or shown == "테스트 곡.wav", shown)
+        self.assertEqual(app._full_path, path)
+        self.assertEqual(app._path_tooltip._text_getter(), path)
+
+    def test_first_screen_puts_open_button_and_steps_in_the_middle(self):
+        app = self.show()
+        self.assertTrue(app.guide_cta.winfo_ismapped())
+        self.assertEqual(app.guide_cta.cget("text"), "음원 열기")
+        self.assertTrue(app.guide_steps.winfo_ismapped())
+        for word in ("열기", "분석", "저장"):
+            self.assertIn(word, app.guide_steps.cget("text"))
+        app.set_file(str(self.song("a.wav")))
+        app.root.update()
+        self.assertFalse(app.guide_cta.winfo_ismapped())
+        self.assertTrue(app.guide_steps.winfo_ismapped())
 
     def test_header_and_notice_tell_which_song_is_shown(self):
         app = self.show()
