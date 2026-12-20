@@ -98,7 +98,7 @@ libsndfile 1.2.2, mpg123 1.32.9, LAME 3.100(세 가지는 `libsndfile_x64.dll` �
 3. libsoxr 을 바꾸려면 `soxr` 소스를 고친 뒤 `.build_venv\Scripts\python.exe -m pip install --force-reinstall --no-deps <고친 폴더>`로 설치합니다.
 4. `build_exe.bat`을 다시 실행합니다.
 
-Windows 배포본은 폴더형입니다. 설치 폴더(또는 무설치 ZIP 을 푼 폴더)의 `_internal\` 안 파일을 호환되는 버전으로 직접 바꿔 넣어도 됩니다(앱 안 업데이트는 `keep-list.txt` 로 옛 파일을 정리하므로, 직접 바꾼 파일은 다음 업데이트 때 새 버전 파일로 되돌아갑니다).
+Windows 배포본은 폴더형입니다. 설치 폴더(또는 무설치 ZIP 을 푼 폴더)의 `_internal\` 안 파일을 호환되는 버전으로 직접 바꿔 넣어도 됩니다(새 설치 파일이 같은 경로의 포장 파일을 덮어쓰며, 설치기는 목록에 없는 파일을 임의로 지우지 않습니다).
 
 이 목적의 교체와 디버깅을 위한 역공학은 제한하지 않습니다.
 

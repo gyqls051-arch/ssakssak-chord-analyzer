@@ -853,3 +853,33 @@ class PackagingTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ExportPathGuardTest(unittest.TestCase):
+    def test_export_refuses_install_folder_programs_folder_and_windows(self):
+        env = {"LOCALAPPDATA": r"C:\Users\tester\AppData\Local", "SystemRoot": r"C:\Windows"}
+        with mock.patch.dict(os.environ, env, clear=False), \
+                mock.patch.object(gui.sys, "frozen", True, create=True), \
+                mock.patch.object(gui.sys, "executable", r"C:\Users\tester\AppData\Local\Programs\SsakSsakChordAnalyzer\SsakSsakChordAnalyzer.exe"):
+            install = r"C:\Users\tester\AppData\Local\Programs\SsakSsakChordAnalyzer"
+            self.assertTrue(gui.save_path_problem(install + r"\_internal\out.mid"))
+            self.assertTrue(gui.save_path_problem(install + r"\out.txt"))
+            self.assertTrue(gui.save_path_problem(r"C:\Users\tester\AppData\Local\Programs\other\out.txt"))
+            self.assertTrue(gui.save_path_problem(r"C:\Windows\out.txt"))
+            self.assertIsNone(gui.save_path_problem(r"C:\Users\tester\Music\out.txt"))
+            self.assertIsNotNone(gui.save_path_problem(""))
+
+    def test_export_blocks_unsafe_destination_before_saving(self):
+        app = make_app()
+        with mock.patch.object(gui.sys, "frozen", True, create=True), \
+                mock.patch.object(gui.sys, "executable", r"C:\Apps\Chord\SsakSsakChordAnalyzer.exe"), \
+                mock.patch.dict(os.environ, {"LOCALAPPDATA": r"C:\Users\tester\AppData\Local"}):
+            app._ask_save_path = lambda *a: r"C:\Apps\Chord\_internal\out.mid"
+            saved = []
+            with mock.patch("sys.stdout", new=io.StringIO()):
+                app._export("MIDI", ".mid", [], lambda path: saved.append(path) or True)
+            self.assertEqual(saved, [])
+            self.assertFalse(app.exporting)
+            self.assertTrue(app.dialog.called)
+            self.assertIn("저장 위치로 사용할 수 없습니다", app.status_var.value)
+            self.assertIn("저장할 수 없습니다", app.dialog.call_args.args[1])

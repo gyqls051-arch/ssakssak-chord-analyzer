@@ -47,8 +47,7 @@ SignedUninstaller=yes
 [Languages]
 Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
 
-; 옛 _internal 을 설치 전에 지우지 않는다: 새 파일을 다 놓은 뒤, 새 판 keep-list.txt 에 없는 옛 파일만 [Code] 가 정리한다.
-; 도중에 실패해도 옛 파일이 남아 있고, 같은 설치 파일을 다시 실행하면 정상으로 돌아온다. keep-list.txt 는 make_keep_list.py 가 만든다.
+; keep-list.txt는 빌드 결과 점검용이다. 이전 파일의 소유권을 증명하지 않는다.
 #if !FileExists("dist\" + MyDistDir + "\keep-list.txt")
   #error dist\{#MyDistDir}\keep-list.txt 가 없습니다. make_keep_list.py 를 먼저 돌리세요.
 #endif
@@ -105,42 +104,8 @@ begin
   Exec(ExpandConstant('{app}\{#MyAppExeName}'), Args, '', SW_SHOWNORMAL, ewNoWait, ResultCode);
 end;
 
-// 새 파일을 다 놓은 뒤, keep-list.txt 에 없는 _internal 안 옛 파일만 지운다. 목록이 없거나 너무 짧으면 아무것도 지우지 않는다.
-procedure SweepStale(const Dir, Prefix: String; Keep: TStringList);
-var
-  FindRec: TFindRec;
-  Name, Rel: String;
-begin
-  if not FindFirst(Dir + '\*', FindRec) then
-    Exit;
-  try
-    repeat
-      if (FindRec.Name = '.') or (FindRec.Name = '..') then
-        Continue;
-      Name := FindRec.Name;
-      Rel := Lowercase(Prefix + Name);
-      if FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY <> 0 then
-      begin
-        if FindRec.Attributes and FILE_ATTRIBUTE_REPARSE_POINT = 0 then
-        begin
-          SweepStale(Dir + '\' + Name, Rel + '\', Keep);
-          RemoveDir(Dir + '\' + Name);  // 비어 있을 때만 지워진다
-        end;
-      end
-      else if Keep.IndexOf(Rel) < 0 then
-        DeleteFile(Dir + '\' + Name);
-    until not FindNext(FindRec);
-  finally
-    FindClose(FindRec);
-  end;
-end;
-
-// 완료 표시(install-complete.txt, 안의 글자는 버전): 설치를 시작할 때 지우고, 모든 파일을 놓고 옛 파일 정리까지 마친 맨 끝에만 쓴다.
-// 도중에 멈춘 설치에는 이 표시가 없으므로 앱은 버전 숫자만 맞아도 '업데이트했어요'라고 하지 않고 받은 설치 파일도 지우지 않는다.
+// 과거 저장 위치와 사용자 파일을 구분할 신뢰 가능한 이전 해시 목록이 없어 잔여 파일을 보존한다.
 procedure CurStepChanged(CurStep: TSetupStep);
-var
-  Keep: TStringList;
-  ListPath: String;
 begin
   if CurStep = ssInstall then
   begin
@@ -149,21 +114,6 @@ begin
   end;
   if CurStep <> ssPostInstall then
     Exit;
-  ListPath := ExpandConstant('{app}\keep-list.txt');
-  if FileExists(ListPath) then
-  begin
-    Keep := TStringList.Create;
-    try
-      Keep.Sorted := True;
-      Keep.Duplicates := dupIgnore;
-      Keep.CaseSensitive := False;
-      Keep.LoadFromFile(ListPath);
-      if Keep.Count >= 50 then
-        SweepStale(ExpandConstant('{app}\_internal'), '', Keep);
-    finally
-      Keep.Free;
-    end;
-  end;
   SaveStringToFile(ExpandConstant('{app}\install-complete.txt'), '{#MyAppVersion}', False);
   Log('InstallMarker: install-complete.txt written ({#MyAppVersion})');
   RelaunchApp();
@@ -308,56 +258,4 @@ begin
     Result := '실행 중인 {#MyAppName}를 확인하지 못했습니다. 앱을 닫은 뒤 다시 설치해 주세요.';
 end;
 
-var
-  DeleteUserData: Boolean;
-
-// 제거할 때 설정·기록 삭제 여부를 묻는다. 기본은 보존(아니요)이고, 조용한 제거에서도 보존한다.
-function InitializeUninstall(): Boolean;
-var
-  Answer: Integer;
-begin
-  DeleteUserData := False;
-  Result := True;
-  if not UninstallSilent then
-  begin
-    Answer := MsgBox('설정과 {#MyDataName}도 함께 삭제할까요?' + #13#10 + #13#10 +
-      '아니요(기본)를 선택하면 설정과 {#MyDataName}을 남겨 두어 다시 설치할 때 그대로 이어서 씁니다.' + #13#10 +
-      '예를 선택하면 이 폴더를 함께 쓰는 무설치판의 설정과 {#MyDataName}도 함께 삭제됩니다.',
-      mbConfirmation, MB_YESNO or MB_DEFBUTTON2);
-    DeleteUserData := (Answer = IDYES);
-  end;
-end;
-
-function SafeSettingsDir: String;
-var
-  Base, Dir: String;
-begin
-  Result := '';
-  Base := NormalizedDir(ExpandConstant('{localappdata}'));
-  Dir := NormalizedDir(ExpandConstant('{localappdata}\{#MySettingsDirName}'));
-  if (Base <> '') and (Length(Base) > 3) and (not PathSame(Dir, Base))
-     and PathStartsWith(Dir, AddBackslash(Base), True) then
-    Result := Dir;
-end;
-
-procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
-var
-  Dir: String;
-begin
-  if (CurUninstallStep = usPostUninstall) and DeleteUserData then
-  begin
-    Dir := SafeSettingsDir;
-    if Dir = '' then
-    begin
-      Log('설정 폴더 경로를 확인하지 못해 삭제하지 않았습니다.');
-      if not UninstallSilent then
-        MsgBox('설정 폴더 경로를 확인하지 못해 삭제하지 않았습니다.', mbError, MB_OK);
-    end
-    else if DirExists(Dir) and (not DelTree(Dir, True, True, True)) then
-    begin
-      Log('설정 폴더를 모두 지우지 못했습니다: ' + Dir);
-      if not UninstallSilent then
-        MsgBox('설정 폴더를 모두 지우지 못했습니다. 남은 파일을 직접 확인해 주세요:' + #13#10 + Dir, mbError, MB_OK);
-    end;
-  end;
-end;
+// 설정 폴더에도 사용자가 저장한 영상이 있을 수 있다. 제거 시에도 그대로 둔다.
