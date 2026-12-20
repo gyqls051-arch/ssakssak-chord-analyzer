@@ -9,6 +9,8 @@
 
 [Setup]
 AppId={#MyAppId}
+; 이전 버전의 제거 로그를 승계하지 않고 새 로그로 덮어쓴다(옛 [Files] 기록이 바뀐 파일을 지우지 못하게).
+UninstallLogMode=overwrite
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} v{#MyAppVersion}
@@ -374,6 +376,7 @@ begin
   end;
   Info := '이 폴더는 설치 전 기존 설치 폴더의 파일을 그대로 복사한 백업입니다.' + #13#10 +
     '설치가 실패하거나 원래 파일이 필요하면 files 폴더의 내용을 설치 폴더로 되돌려 놓으세요.' + #13#10 +
+    '백업 안의 옛 제거 프로그램은 실행하지 마세요.' + #13#10 +
     '원래 설치 폴더: ' + AppDir + #13#10;
   SaveStringToFile(AddBackslash(Candidate) + 'README.txt', Info, False);
   Log('SsakBackupDir=' + Candidate);
@@ -688,6 +691,49 @@ begin
     RemoveEmptyDirs(AppDir);
 end;
 
+// 새 설치가 Inno 제거 로그를 새로 만들기 전에 옛 제거기(uninsNNN.exe/.dat)를 지운다.
+// 옛 [Files] 기록이 새 제거기에 승계되어 바뀐 파일을 지우는 것을 막는다. 지우지 못하면 설치를 멈춘다.
+function RemoveLegacyUninstallArtifacts(const AppDir: String): String;
+var
+  R: TFindRec;
+  Low, Full: String;
+begin
+  Result := '';
+  if not FindFirst(AddBackslash(AppDir) + 'unins*.*', R) then
+    Exit;
+  try
+    repeat
+      if (R.Name <> '.') and (R.Name <> '..') then
+      begin
+        Low := LowerCase(R.Name);
+        if (Length(Low) = 12) and (Copy(Low, 1, 5) = 'unins') and (Low[9] = '.')
+          and (Low[6] >= '0') and (Low[6] <= '9') and (Low[7] >= '0') and (Low[7] <= '9')
+          and (Low[8] >= '0') and (Low[8] <= '9')
+          and ((Copy(Low, 10, 3) = 'exe') or (Copy(Low, 10, 3) = 'dat')) then
+        begin
+          Full := AddBackslash(AppDir) + R.Name;
+          if PathChainHasReparse(Full) then
+          begin
+            Result := '이전 제거 프로그램 파일에 링크가 있어 설치를 멈췄습니다. 지원 안내를 확인해 주세요.';
+            Exit;
+          end;
+          if ((R.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0) and FileExists(Full) then
+          begin
+            DeleteFile(Full);
+            if FileExists(Full) then
+            begin
+              Result := '이전 제거 프로그램을 정리하지 못해 설치를 멈췄습니다. 실행 중인 제거 프로그램이나 백신을 확인해 주세요.';
+              Exit;
+            end;
+          end;
+        end;
+      end;
+    until not FindNext(R);
+  finally
+    FindClose(R);
+  end;
+end;
+
 // 설치 폴더가 비어 있거나 이 앱이 먼저 설치한 폴더일 때만 허용한다.
 // 다른 파일이 있는 폴더에는 설치하지 않고, 링크(정션)는 따라가지 않는다.
 // 덮어쓰기 전 기존 파일은 백업하고, 제거는 해시가 일치하는 소유 파일만 지운다.
@@ -756,6 +802,8 @@ begin
     end;
   end;
   Result := PrepareTransitionBackup(AppDir);
+  if Result = '' then
+    Result := RemoveLegacyUninstallArtifacts(AppDir);
 end;
 
 // 설정 폴더에도 사용자가 저장한 영상이 있을 수 있다. 제거 시에도 그대로 둔다.
