@@ -104,20 +104,23 @@ class InstallerTest(unittest.TestCase):
         self.assertIn('Name: "{autodesktop}\\{#MyAppName}"', text)
         self.assertIn('AppUserModelID: "{#MyAppUserModelID}"', text)
         self.assertEqual(prod_defines()["MySettingsDirName"], "SsakSsakChordAnalyzer")
-        uninstall_delete = text.split("[UninstallDelete]", 1)[1].split("[", 1)[0]
-        entries = [line for line in uninstall_delete.splitlines() if line.startswith("Type:")]
-        self.assertEqual(entries, ['Type: files; Name: "{app}\\install-complete.txt"'])
+        self.assertNotIn("[UninstallDelete]", text)
         self.assertNotIn("DeleteUserData", text)
         self.assertNotIn("DelTree", text)
-        self.assertNotIn("CurUninstallStepChanged", text)
         self.assertNotIn("SweepStale", text)
+        self.assertIn("GetSHA256OfFile(", text)
+        self.assertIn("'# ssak-owned-v1'", text)
+        self.assertIn("CurUninstallStepChanged", text)
+        self.assertIn("kept changed file", text)
 
     def test_uninstall_does_not_delete_the_settings_folder(self):
         text = full_text()
         self.assertNotIn("DeleteUserData", text)
         self.assertNotIn("DelTree", text)
         self.assertNotIn("InitializeUninstall", text)
-        self.assertIn('Type: files; Name: "{app}\\install-complete.txt"', text)
+        self.assertIn("GetSHA256OfFile(", text)
+        self.assertIn("'# ssak-owned-v1'", text)
+        self.assertIn("CurUninstallStepChanged", text)
         self.assertIn("설정 폴더에도 사용자가 저장한", text)
 
     def test_license_and_source_notice_files_are_installed(self):
@@ -312,7 +315,8 @@ class InstallerTest(unittest.TestCase):
         self.assertIn("ssInstall", step)
         self.assertNotIn("SweepStale", text)
         self.assertNotIn("DelTree", text)
-        self.assertNotIn("RemoveDir(", text)
+        self.assertIn("GetSHA256OfFile(", common_text())
+        self.assertIn("PathChainHasReparse", common_text())
         import update_product
         self.assertEqual(update_product.INSTALL_MARKER, "install-complete.txt")
         self.assertIn("#error dist\\{#MyDistDir}\\keep-list.txt", text)  # 목록이 없으면 설치 파일을 만들지 않는다
