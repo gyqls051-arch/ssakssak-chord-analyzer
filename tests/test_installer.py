@@ -334,6 +334,26 @@ class InstallerTest(unittest.TestCase):
         self.assertLess(workflow.index("make_keep_list.py"), workflow.index("ISCC.exe"))
         self.assertIn("actions/attest-build-provenance@", workflow)
 
+    def test_keep_list_tool_refuses_a_build_without_the_signature_parts(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        try:
+            import make_keep_list
+        finally:
+            sys.path.remove(str(ROOT / "scripts"))
+        with tempfile.TemporaryDirectory() as td:
+            internal = Path(td) / "_internal"
+            internal.mkdir()
+            for i in range(60):
+                (internal / f"f{i}.dll").write_bytes(b"x")
+            with self.assertRaises(SystemExit) as ctx:
+                make_keep_list.make_keep_list(Path(td))
+            self.assertIn("cryptography", str(ctx.exception))
+            (internal / "cryptography" / "hazmat" / "bindings").mkdir(parents=True)
+            (internal / "cryptography" / "hazmat" / "bindings" / "_rust.pyd").write_bytes(b"x")
+            (internal / "_cffi_backend.cp313-win_amd64.pyd").write_bytes(b"x")
+            out = make_keep_list.make_keep_list(Path(td))
+            self.assertIn("cryptography\\hazmat\\bindings\\_rust.pyd", out.read_text(encoding="utf-8"))
+
     def test_signature_check_module_is_not_loaded_when_the_app_starts(self):
         """cryptography 는 업데이트를 확인할 때만 불러온다(앱을 켜는 시간에 넣지 않는다)."""
         code = ("import sys,types; sys.modules['analyze']=types.ModuleType('analyze'); "
