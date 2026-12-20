@@ -65,7 +65,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m unittest discover -s tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -m pytest tests/test_publisher_update.py tests/test_publisher_sign.py -q -p no:cacheprovider
+          python -m pytest tests/signing -q -p no:cacheprovider
 
       - name: Collect third-party licenses
         shell: pwsh

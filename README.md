@@ -108,7 +108,7 @@ python analyze.py --input song.mp3 --output chords.txt --sevenths --visualize
 ```bash
 python test_analyze.py                  # 분석 엔진 (librosa 필요)
 python -m unittest discover -s tests    # 화면 · 업데이트 · 배포 설정 (librosa 불필요)
-python -m pytest tests/test_publisher_update.py tests/test_publisher_sign.py -q    # 서명 확인 · 서명 도구 (pytest 필요)
+python -m pytest tests/signing -q    # 서명 확인 · 서명 도구 (pytest 필요; unittest 로는 돌지 않는다)
 ```
 
 `test_analyze.py` 테스트: 템플릿 생성, 코드 이름 파싱(샤프 루트 회귀 포함), 로마 숫자 변환,
