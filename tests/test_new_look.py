@@ -158,14 +158,18 @@ class ScreenTest(TempAppTest):
         analyze_file(app, self.song(LONG), {**_sample_result(LONG), "key_label": "D# Major 또는 C Minor"})
         app._export_done("이미지", "C:/" + LONG, "", None)
         buttons = (app.open_btn, app.settings_btn, app.recent_combo, app.clear_recent_btn, app.view_btn, app.analyze_btn,
-                   app.sevenths_check, app.doc_btn, app.image_btn, app.midi_btn, app.folder_btn, app.key_label,
-                   app.meta_label, app.title_label)
+                   app.listen_btn, app.listen_volume, app.sevenths_check, app.doc_btn, app.image_btn, app.midi_btn,
+                   app.folder_btn, app.key_label, app.meta_label, app.title_label)
         for size in ((640, 420), (760, 560), (860, 600), (960, 700), (1500, 900)):
             app.root.geometry("{}x{}".format(*map(app.px, size)))
             app.root.update()
             right, bottom = app.root.winfo_rootx() + app.root.winfo_width(), app.adbar.winfo_rooty()
             for w in buttons:
-                with self.subTest(size=size, widget=str(w.cget("text") if w is not app.recent_combo else "recent")):
+                try:
+                    label = str(w.cget("text"))
+                except tk.TclError:
+                    label = w.winfo_class()
+                with self.subTest(size=size, widget=label):
                     self.assertTrue(w.winfo_ismapped())
                     self.assertGreaterEqual(w.winfo_width(), w.winfo_reqwidth())
                     self.assertLessEqual(w.winfo_rootx() + w.winfo_width(), right)
@@ -211,7 +215,8 @@ class ScreenTest(TempAppTest):
         # 보이는 순서대로, 광고는 끝. 뒤에 가려진 글 칸에는 들르지 않는다
         self.assertEqual([w for w in reached if w is not app.root], [
             app.open_btn, app.settings_btn, app.recent_combo, app.clear_recent_btn, app.view_btn, app.sevenths_check,
-            app.analyze_btn, app.cards.canvas, app.doc_btn, app.image_btn, app.midi_btn, app.ad_banner_label])
+            app.analyze_btn, app.listen_btn, app.listen_volume, app.cards.canvas, app.doc_btn, app.image_btn,
+            app.midi_btn, app.ad_banner_label])
 
 
 class ThemeTest(unittest.TestCase):
