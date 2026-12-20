@@ -1228,6 +1228,29 @@ def shorten_middle(text: str, limit: int = 60) -> str:
     return text[:head] + "…" + text[-(limit - head - 1):]
 
 
+def _short_path(path: str) -> str:
+    """파일 이름과 바로 위 폴더 이름만 남긴다. 전체 경로는 마우스를 올리면 보여 준다."""
+    clean = os.path.normpath(path) if path else ""
+    if not clean:
+        return ""
+    parent, name = os.path.split(clean)
+    folder = os.path.basename(parent) if parent else ""
+    return f"{folder}/{name}" if folder else name
+
+
+def _short_path_label(path: str, font, width: int, gap: int) -> str:
+    """폴더 이름만 줄이고 파일 이름은 남긴다. 자리가 없으면 파일 이름만 줄인다."""
+    short = _short_path(path)
+    folder, sep, name = short.rpartition("/")
+    if not folder:
+        return ui_kit.elide(name, font, width, middle=True)
+    rest = sep + name
+    room = width - font.measure(rest)
+    if room >= gap:
+        return ui_kit.elide(folder, font, room, middle=True) + rest
+    return ui_kit.elide(name, font, width, middle=True)
+
+
 def _fit_aspect_size(src_w: int, src_h: int, max_w: int, max_h: int) -> tuple[int, int]:
     """원본 비율을 유지하면서 max_w x max_h 안에 맞추는 크기를 계산한다."""
     if src_w <= 0 or src_h <= 0:
@@ -1308,6 +1331,8 @@ class App:
         self._recent_save_generation = 0
 
         root.title(ui_kit.APP_NAME)
+        if not getattr(root, "_brand_icon", None):
+            ui_kit.set_window_icon(root)
         self.scale = max(1.0, root.winfo_fpixels("1i") / 96)
         self.kit = ui_kit.setup(root, self.scale)
         root.configure(bg=self.kit.theme.bg)
@@ -1425,6 +1450,8 @@ class App:
         self.meta_label = ttk.Label(self.info_row, style="Meta.Band.TLabel")
         self.meta_label.pack(side="left")
         self.path_label = ttk.Label(self.header_left, style="Path.Band.TLabel")
+        self._full_path = ""
+        self._path_tooltip = ui_kit.Tooltip(self.path_label, lambda: self._full_path, kit)
 
         buttons = ttk.Frame(right, style="Band.TFrame")
         buttons.pack(anchor="e")
@@ -1497,6 +1524,8 @@ class App:
         self.guide_title.pack()
         self.guide_text = ttk.Label(box, justify="center", anchor="center")
         self.guide_text.pack(pady=(px(6), 0))
+        self.guide_cta = self._button(box, "음원 열기", self.pick_file, "Primary.TButton", "folder", takefocus=0)
+        self.guide_steps = ttk.Label(box, text="1  열기   →   2  분석   →   3  저장", style="Muted.TLabel")
         self.guide_note = ttk.Label(box, style="Muted.TLabel", justify="center", anchor="center")
         self._show_as_text = False
 
@@ -1585,7 +1614,8 @@ class App:
         name = os.path.splitext(os.path.basename(path))[0] if path else "음원을 열어 주세요"
         big = self.kit.title if self._window_size[1] >= self.px(600) else self.kit.h1
         self.title_label.configure(text=ui_kit.elide(name, big, width))
-        self.path_label.configure(text=ui_kit.elide(path, self.kit.small, width, middle=True))
+        self._full_path = path
+        self.path_label.configure(text=_short_path_label(path, self.kit.small, width, self.px(30)))
         key = _key_text(self.result) if shown else ""
         if key:
             self.key_label.configure(text=key)
@@ -1671,6 +1701,14 @@ class App:
                     "결과는 참고용 근사치이며, 파일은 저장 단추를 눌렀을 때만 만듭니다.")
         self.guide_title.configure(text=title)
         self.guide_text.configure(text=text)
+        self.guide_cta.pack_forget()
+        self.guide_steps.pack_forget()
+        if not self.running:
+            anchor = self.guide_text
+            if not self.last_input:
+                self.guide_cta.pack(pady=(self.px(18), 0), after=anchor)
+                anchor = self.guide_cta
+            self.guide_steps.pack(pady=(self.px(12), 0), after=anchor)
         self.guide_note.configure(text=note)
         if note:
             self.guide_note.pack(pady=(self.px(14), 0))

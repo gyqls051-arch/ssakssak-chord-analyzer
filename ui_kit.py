@@ -124,15 +124,45 @@ def tint_title_bar(win, theme: Theme, color: str) -> None:
     """Windows 제목줄을 화면과 같은 색으로 맞춘다. 지원하지 않는 Windows 에서는 기본 색이 남는다."""
     if sys.platform != "win32":
         return
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+        user32.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        user32.GetAncestor.restype = ctypes.c_void_p
+        dwmapi.DwmSetWindowAttribute.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint]
+        dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+    except (AttributeError, OSError):
+        return
+
     def colorref(value: str) -> int:
         return int(value[5:7] + value[3:5] + value[1:3], 16)
-    try:
-        hwnd = ctypes.windll.user32.GetAncestor(win.winfo_id(), 2)
-        for attribute, value in ((20, int(theme.dark)), (35, colorref(color)), (36, colorref(theme.ink))):
-            data = ctypes.c_int(value)
-            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attribute, ctypes.byref(data), 4)
-    except (AttributeError, OSError):
-        pass
+
+    def apply() -> None:
+        try:
+            hwnd = user32.GetAncestor(win.winfo_id(), 2)  # Tk 바깥 틀(제목줄이 있는 창)
+        except (tk.TclError, AttributeError, OSError):
+            return
+        if not hwnd:
+            return
+        current_theme, current_color = getattr(win, "_ssak_title_bar", (theme, color))
+        dark = ctypes.c_int(int(current_theme.dark))
+        # Windows 10 2004 이후는 20, 그 앞 1909 까지는 19 다. 둘 다 안 되면 조용히 넘어간다.
+        if dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark)) != 0:
+            dwmapi.DwmSetWindowAttribute(hwnd, 19, ctypes.byref(dark), ctypes.sizeof(dark))
+        for attribute, value in ((34, colorref(current_theme.bg)), (35, colorref(current_color)),
+                                 (36, colorref(current_theme.ink))):
+            data = ctypes.c_uint(value)
+            dwmapi.DwmSetWindowAttribute(hwnd, attribute, ctypes.byref(data), ctypes.sizeof(data))
+
+    win._ssak_title_bar = (theme, color)
+    apply()
+    # Tk 는 창을 처음 보일 때 제목줄이 있는 바깥 틀을 만든다. 보인 뒤에 한 번 더 맞춘다.
+    if not getattr(win, "_ssak_title_bar_bound", False):
+        try:
+            win._ssak_title_bar_bound = True
+            win.bind("<Map>", lambda event: apply() if event.widget is win else None, add="+")
+        except (tk.TclError, AttributeError):
+            pass
 
 
 _fonts_added = False
@@ -381,6 +411,11 @@ class Kit:
         """안내창의 바탕과 제목줄."""
         win.title(title)
         win.configure(bg=self.theme.bg)
+        root = self.root
+        if not getattr(root, "_brand_icon", None):
+            set_window_icon(root)
+        if win is not root:
+            win.iconphoto(False, *root._brand_icon)
         tint_title_bar(win, self.theme, self.theme.bg)
 
 
@@ -494,6 +529,41 @@ class ChordCards(ttk.Frame):
                                font=self.kit.small, fill=t.muted, tags="card")
             canvas.create_text(x + px(14), y + px(32), text=chord, anchor="nw", font=self.kit.chord,
                                fill=t.faint if silent else t.ink, tags="card")
+
+
+class Tooltip:
+    """마우스를 올리면 전체 글을 보여 주는 작은 창. 키보드 초점은 가져가지 않는다."""
+
+    def __init__(self, widget, text_getter, kit: Kit):
+        self.widget, self._text_getter, self.kit, self._tip = widget, text_getter, kit, None
+        widget.bind("<Enter>", self._show, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
+        widget.bind("<Destroy>", self._hide, add="+")
+
+    def _show(self, _event=None):
+        text = self._text_getter()
+        if not text or self._tip is not None:
+            return
+        t = self.kit.theme
+        tip = tk.Toplevel(self.widget)
+        tip.wm_overrideredirect(True)
+        tk.Label(tip, text=text, bg=t.bg, fg=t.ink, font=self.kit.small, justify="left",
+                 padx=self.kit.px(10), pady=self.kit.px(6), highlightthickness=self.kit.px(1),
+                 highlightbackground=t.border).pack()
+        tip.update_idletasks()
+        x = min(self.widget.winfo_rootx(), tip.winfo_screenwidth() - tip.winfo_reqwidth() - self.kit.px(8))
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + self.kit.px(4)
+        tip.geometry(f"+{max(0, x)}+{max(0, y)}")
+        self._tip = tip
+
+    def _hide(self, _event=None):
+        if self._tip is not None:
+            try:
+                self._tip.destroy()
+            except tk.TclError:
+                pass
+            self._tip = None
 
 
 def show_notice(root, heading: str, text: str) -> None:
