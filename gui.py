@@ -2591,22 +2591,9 @@ class App:
         player = getattr(self, "_player", None)
         if player is None:
             return
-        error = player.error
-        if error is not None:
-            self._player = None
-            cards = getattr(self, "cards", None)
-            if cards is not None:
-                try:
-                    cards.set_current(None)
-                except tk.TclError:
-                    pass
-            self._update_listen_button(False)
-            message = str(error) or chord_player.DEVICE_ERROR
-            self.status_var.set(message)
-            self.refresh_buttons()
-            self.dialog("코드 듣기", "소리를 낼 수 없습니다", message, [("확인", None)])
-            return
         if not player.is_playing():
+            # 재생이 끝난 것을 먼저 본 뒤 오류를 읽는다(오류가 먼저 생기고 재생 표시가 꺼지는 순서라 놓치지 않는다).
+            error = player.error
             self._player = None
             cards = getattr(self, "cards", None)
             if cards is not None:
@@ -2615,8 +2602,14 @@ class App:
                 except tk.TclError:
                     pass
             self._update_listen_button(False)
-            self.refresh_buttons()
-            self.status_var.set("코드 듣기를 마쳤어요")
+            if error is not None:
+                message = str(error) or chord_player.DEVICE_ERROR
+                self.status_var.set(message)
+                self.refresh_buttons()
+                self.dialog("코드 듣기", "소리를 낼 수 없습니다", message, [("확인", None)])
+            else:
+                self.refresh_buttons()
+                self.status_var.set("코드 듣기를 마쳤어요")
             return
         index = player.current_index()
         cards = getattr(self, "cards", None)

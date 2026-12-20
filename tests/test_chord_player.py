@@ -90,6 +90,10 @@ def notes_for(chord):
 
 
 class ChordPlayerTest(unittest.TestCase):
+    def setUp(self):
+        chord_player._pending_closes.clear()
+        self.addCleanup(chord_player._pending_closes.clear)
+
     def make(self, segments, output=None, clock=None, volume=70, tempo=0.0):
         out = output or FakeOutput(clock)
         player = chord_player.ChordPlayer(
@@ -363,6 +367,58 @@ print(json.dumps({'ok': ok, 'calls': calls}))
             self.assertEqual(fake.close_calls, chord_player.CLOSE_ATTEMPTS + 1)
             self.assertIsNone(out._handle)
 
+    def test_new_player_closes_old_pending_device_before_opening(self):
+        class FakeWinmm:
+            def __init__(self, results):
+                self.results = list(results)
+                self.close_calls = self.reset_calls = self.open_calls = 0
+                self.opens = 0
+                self.messages = []
+
+            def midiOutOpen(self, handle_ref, *args):
+                self.open_calls += 1
+                if self.opens:
+                    return 4  # 옛 장치가 아직 열려 있으면 새 열기를 거부
+                self.opens = 1
+                handle_ref._obj.value = 321
+                return 0
+
+            def midiOutReset(self, handle):
+                self.reset_calls += 1
+                return 0
+
+            def midiOutClose(self, handle):
+                self.close_calls += 1
+                result = self.results.pop(0) if self.results else 0
+                if result == 0:
+                    self.opens = 0
+                return result
+
+            def midiOutShortMsg(self, handle, message):
+                self.messages.append(message)
+                return 0
+
+        fake = FakeWinmm([7, 7, 7, 0])
+        with mock.patch.object(chord_player.ctypes, "WinDLL", return_value=fake), \
+                mock.patch.object(chord_player.time, "sleep", lambda _s: None):
+            first = chord_player.ChordPlayer([("C", 0.0, 10.0)], notes_fn=notes_for)
+            first.play(0)
+            self.assertTrue(wait_until(lambda: fake.open_calls == 1 and fake.messages))
+            first.stop()
+            self.assertTrue(wait_until(lambda: fake.close_calls == 3))
+            self.assertEqual(fake.opens, 1)
+            self.assertEqual(len(chord_player._pending_closes), 1)
+            second = chord_player.ChordPlayer([("Am", 0.0, 10.0)], notes_fn=notes_for)
+            second.play(0)
+            self.assertTrue(wait_until(lambda: fake.close_calls >= 4 and fake.open_calls >= 2
+                                       and any((m & 0xFF) == 0x90 for m in fake.messages[-4:])))
+            self.assertIsNone(second.error)
+            self.assertTrue(second.is_playing())
+            self.assertEqual(chord_player._pending_closes, [])
+            self.assertEqual(fake.opens, 1)
+            second.stop()
+            self.assertTrue(wait_until(lambda: fake.opens == 0))
+
     def test_long_chord_restrikes_each_bar_when_tempo_known(self):
         clock = FakeClock()
         player, out = self.make([("C", 0.0, 5.0)], clock=clock, tempo=120.0)
@@ -396,6 +452,8 @@ print(json.dumps({'ok': ok, 'calls': calls}))
 class GuiListenTest(TempAppTest):
     def setUp(self):
         super().setUp()
+        chord_player._pending_closes.clear()
+        self.addCleanup(chord_player._pending_closes.clear)
         self.cp = gui.chord_player
         self.outputs = []
         outer = self
@@ -606,6 +664,53 @@ class GuiListenTest(TempAppTest):
         self.assertIn(cp.DEVICE_ERROR, str(app.dialog.call_args))
         self.assertIsNone(app.cards.current)
         self.assertTrue(wait_until(lambda: old_out.closed))
+
+    def test_listen_tick_reads_error_after_seeing_stopped(self):
+        cp = self.cp
+
+        class RacePlayer:
+            def __init__(self):
+                self.playing_reads = self.error_reads = 0
+
+            def is_playing(self):
+                self.playing_reads += 1
+                return False
+
+            @property
+            def error(self):
+                self.error_reads += 1
+                return cp.MidiUnavailable(cp.DEVICE_ERROR) if self.playing_reads else None
+
+            def current_index(self):
+                return None
+
+        app = self.show()
+        analyze_file(app, self.song("a.wav"))
+        app.root.update()
+        app.dialog = mock.Mock()
+        race = RacePlayer()
+        app._player = race
+        app._listen_tick()
+        self.assertEqual(race.playing_reads, 1)
+        self.assertEqual(race.error_reads, 1)
+        self.assertIn(cp.DEVICE_ERROR, app.status_var.get())
+        self.assertNotIn("마쳤어요", app.status_var.get())
+        self.assertTrue(app.dialog.called)
+        self.assertEqual(app.listen_btn.cget("text"), "코드 듣기")
+        self.assertIsNone(app.cards.current)
+
+        class DonePlayer:
+            error = None
+
+            def is_playing(self):
+                return False
+
+            def current_index(self):
+                return None
+
+        app._player = DonePlayer()
+        app._listen_tick()
+        self.assertIn("마쳤어요", app.status_var.get())
 
     def test_slow_send_app_close_returns_quickly(self):
         cp = self.cp
