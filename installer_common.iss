@@ -1236,6 +1236,29 @@ begin
   end;
 end;
 
+// 설치 프로그램이 스스로 쓰는 제어 파일과 Inno가 새로 만든 제거기 파일은 사용자 편집본과 구분한다.
+function IsInstallerControlFile(const Rel: String): Boolean;
+begin
+  Result := (CompareText(Rel, SSAK_MANIFEST_NAME) = 0)
+    or (CompareText(Rel, SSAK_PACKAGE_LIST_NAME) = 0)
+    or (CompareText(Rel, SSAK_INSTALL_MARKER_NAME) = 0);
+end;
+
+function IsInstallerUninstallerArtifact(const Path: String): Boolean;
+var
+  Name, Ext: String;
+begin
+  Result := False;
+  Name := LowerCase(ExtractFileName(Path));
+  if Copy(Name, 1, 5) <> 'unins' then
+    Exit;
+  Ext := ExtractFileExt(Name);
+  if Ext = '.dat' then
+    Result := IsOurInnoDat(Path)
+  else if Ext = '.exe' then
+    Result := IsInnoUninstallerExe(Path);
+end;
+
 procedure RestoreBackupFilesBestEffort(const Src, Dst, RelDir: String);
 var
   R: TFindRec;
@@ -1292,14 +1315,23 @@ begin
             end;
             if CurHash = OldHash then
               Continue;
-            NewHash := RollbackPackageHash(Rel);
-            if (NewHash <> '') and (CurHash = NewHash) then
+            // 제어 파일과 새 Inno 제거기 산출물은 실패한 설치가 남긴 것이므로 백업 원본으로 되돌린다.
+            if IsInstallerControlFile(Rel) or IsInstallerUninstallerArtifact(D) then
             begin
               if not FileCopy(S, D, False) then
-                AddRollbackConflict('Could not restore old file (write failed); old copy remains in backup: ' + Rel);
+                AddRollbackConflict('Could not restore installer control/uninstaller file (write failed); old copy remains in backup: ' + Rel);
             end
             else
-              AddRollbackConflict('KEPT user-edited/unknown current file; old copy remains in backup: ' + Rel);
+            begin
+              NewHash := RollbackPackageHash(Rel);
+              if (NewHash <> '') and (CurHash = NewHash) then
+              begin
+                if not FileCopy(S, D, False) then
+                  AddRollbackConflict('Could not restore old file (write failed); old copy remains in backup: ' + Rel);
+              end
+              else
+                AddRollbackConflict('KEPT user-edited/unknown current file; old copy remains in backup: ' + Rel);
+            end;
           end;
         end;
       end;
@@ -1307,6 +1339,57 @@ begin
   finally
     FindClose(R);
   end;
+end;
+
+procedure RemoveNewUninstallerArtifacts(const AppDir, BackupDir: String);
+var
+  R: TFindRec;
+  Full, Rel: String;
+begin
+  if not FindFirst(AddBackslash(AppDir) + 'unins*.*', R) then
+    Exit;
+  try
+    repeat
+      if (R.Name <> '.') and (R.Name <> '..') and ((R.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0)
+        and ((R.Attributes and FILE_ATTRIBUTE_REPARSE_POINT) = 0) and IsUninstallerFile(R.Name) then
+      begin
+        Rel := R.Name;
+        if not FileExists(AddBackslash(BackupDir) + Rel) then
+        begin
+          Full := AddBackslash(AppDir) + Rel;
+          if IsInstallerUninstallerArtifact(Full) then
+          begin
+            if DeleteFile(Full) then
+              Log('Removed new uninstaller artifact from failed install: ' + Rel)
+            else
+              AddRollbackConflict('Could not remove new uninstaller artifact from failed install: ' + Rel);
+          end;
+        end;
+      end;
+    until not FindNext(R);
+  finally
+    FindClose(R);
+  end;
+end;
+
+procedure RemoveUnbackedControlFile(const AppDir, BackupDir, Name: String);
+var
+  D: String;
+begin
+  D := AddBackslash(AppDir) + Name;
+  if FileExists(D) and (not DirExists(D)) and (not PathChainHasReparse(D))
+    and (not FileExists(AddBackslash(BackupDir) + Name)) then
+  begin
+    if not DeleteFile(D) then
+      AddRollbackConflict('Could not remove new installer control file from failed install: ' + Name);
+  end;
+end;
+
+procedure RemoveNewInstallerControlFiles(const AppDir, BackupDir: String);
+begin
+  RemoveUnbackedControlFile(AppDir, BackupDir, SSAK_MANIFEST_NAME);
+  RemoveUnbackedControlFile(AppDir, BackupDir, SSAK_PACKAGE_LIST_NAME);
+  RemoveUnbackedControlFile(AppDir, BackupDir, SSAK_INSTALL_MARKER_NAME);
 end;
 
 procedure RemoveNewPackageFiles(const AppDir: String);
@@ -1369,6 +1452,8 @@ begin
     if (SsakBackupDir <> '') and (RollbackRoot <> '') then
     begin
       RestoreBackupFilesBestEffort(AddBackslash(SsakBackupDir) + 'files', RollbackRoot, '');
+      RemoveNewUninstallerArtifacts(RollbackRoot, AddBackslash(SsakBackupDir) + 'files');
+      RemoveNewInstallerControlFiles(RollbackRoot, AddBackslash(SsakBackupDir) + 'files');
       RemoveNewPackageFiles(RollbackRoot);
     end;
     if SsakRollbackConflicts = 0 then
@@ -1419,7 +1504,7 @@ begin
     Problem := CheckInstallDir(WizardForm.DirEdit.Text);
     if Problem <> '' then
     begin
-      MsgBox(Problem, mbError, MB_OK);
+      SuppressibleMsgBox(Problem, mbError, MB_OK, IDOK);
       Result := False;
     end;
   end;
