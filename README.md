@@ -119,6 +119,14 @@ python -m unittest discover -s tests    # 화면 · 업데이트 · 배포 설�
 자동으로 진행됩니다 (수 분 소요). 결과물은 `dist/SsakSsakChordAnalyzer.exe`
 (GitHub Releases에는 ASCII 파일명으로 배포).
 
+### 공용 설치 조각 사본 확인
+
+`installer_common.iss`와 `tools/inno_sign.ps1`은 두 저장소에 같은 사본으로 둡니다. 릴리스 전에 두 저장소를 나란히 복제한 상위 폴더에서 아래 PowerShell 한 줄로 줄바꿈 차이를 무시해 비교하세요.
+
+```powershell
+$ErrorActionPreference='Stop'; $m='ssakssak-mouse-macro'; $c='ssakssak-chord-analyzer'; 'installer_common.iss','tools/inno_sign.ps1' | ForEach-Object { $a=(Get-Content -Raw (Join-Path $m $_)) -replace "`r`n","`n"; $b=(Get-Content -Raw (Join-Path $c $_)) -replace "`r`n","`n"; if ($a -ne $b) { throw "공용 사본이 다릅니다: $_" } }; '공용 사본이 같습니다'
+```
+
 ### 파일 구조
 
 | 파일 | 역할 |
