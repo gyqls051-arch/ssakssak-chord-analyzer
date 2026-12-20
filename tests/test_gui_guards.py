@@ -166,7 +166,7 @@ class UpdateTest(unittest.TestCase):
         """공개 키가 비어 있는 동안(페이지 열기 방식)에는 내려받기를 시작하지 않고 안내만 한다."""
         for kind in ("new_version", "force_update"):
             app = make_app()
-            app._on_update_result({"kind": kind, "latest": "1.0.2", "release_tag": "v1.0.2",
+            app._on_update_result({"kind": kind, "latest": "1.99.2", "release_tag": "v1.99.2",
                                    "manual_url": RELEASES})
             app._update.start.assert_not_called()
             self.assertIn("공식 릴리스 페이지 열기", labels(app))
@@ -177,17 +177,17 @@ class UpdateTest(unittest.TestCase):
         app._update.signed_result.return_value = object()
         app._update.usable_for.return_value = True
         with mock.patch.object(gui, "in_app_update_available", return_value=True):
-            app._on_update_result({"kind": "new_version", "latest": "1.0.2", "manual_url": RELEASES})
+            app._on_update_result({"kind": "new_version", "latest": "1.99.2", "manual_url": RELEASES})
         self.assertIn(gui.App.UPDATE_LABEL, labels(app))
         dict(app.dialog.call_args.args[3])[gui.App.UPDATE_LABEL]()
-        app._update.start.assert_called_once_with("1.0.2")
+        app._update.start.assert_called_once_with("1.99.2")
 
     def test_unverified_list_falls_back_to_release_page(self):
         app = make_app()
         app._update.signed_result.return_value = object()
         app._update.usable_for.return_value = False
         with mock.patch.object(gui, "in_app_update_available", return_value=True):
-            app._on_update_result({"kind": "new_version", "latest": "1.0.2", "manual_url": RELEASES})
+            app._on_update_result({"kind": "new_version", "latest": "1.99.2", "manual_url": RELEASES})
         self.assertIn("공식 릴리스 페이지 열기", labels(app))
         self.assertNotIn(gui.App.UPDATE_LABEL, labels(app))
         app._update.start.assert_not_called()
@@ -196,36 +196,57 @@ class UpdateTest(unittest.TestCase):
         app = make_app()
         app._update.signed_result.return_value = None
         with mock.patch.object(gui, "in_app_update_available", return_value=True):
-            app._on_update_result({"kind": "new_version", "latest": "1.0.2", "manual_url": RELEASES})
+            app._on_update_result({"kind": "new_version", "latest": "1.99.2", "manual_url": RELEASES})
         app._update.probe.assert_called_once()
         app.dialog.assert_not_called()
 
     def test_refused_start_tells_the_reason(self):
         app = make_app()
         app._update.start.return_value = "분석하는 중이라 업데이트를 시작하지 않았어요. 분석이 끝난 뒤에 다시 눌러 주세요."
-        app._begin_update("1.0.2")
+        app._begin_update("1.99.2")
         self.assertIn("분석하는 중", app.dialog.call_args.args[2])
         self.assertEqual(app.dialog.call_args.args[0], "업데이트를 시작하지 않았어요")
 
-    def test_manual_guidance_names_the_file_for_installed_and_portable_builds(self):
-        for kind, expected in (("installed", "SsakSsakChordAnalyzer-Setup.exe"),
-                               ("portable", "SsakSsakChordAnalyzer-Portable.zip")):
+    def test_unknown_or_old_release_does_not_offer_a_download(self):
+        for kind, latest in (("error", ""), ("manual_update", gui.APP_VERSION)):
             app = make_app()
-            with mock.patch.object(gui.update_product, "install_kind", return_value=kind):
-                app._on_update_result({"kind": "manual_update", "message": "m", "manual_url": RELEASES})
-            body = app.dialog.call_args.args[2]
-            self.assertIn(expected, body)
-            if kind == "installed":
-                self.assertIn("설치판을 쓰고 계십니다", body)
-                self.assertNotIn("무설치판", body)
-            else:
-                self.assertIn("무설치판을 쓰고 계십니다", body)
-                self.assertNotIn("SsakSsakChordAnalyzer-Setup.exe", body)
+            app._on_update_result({"kind": kind, "_manual": True, "latest": latest,
+                                   "message": "m", "manual_url": RELEASES})
+            text = app.dialog.call_args.args[2]
+            self.assertNotIn(".exe", text)
+            self.assertNotIn(".zip", text)
+            self.assertNotIn("공식 릴리스 페이지 열기", labels(app))
+            if kind == "error":
+                self.assertEqual(labels(app), ["다시 시도", "닫기"])
+
+    def test_new_release_link_targets_its_tag_without_claiming_a_specific_file(self):
+        app = make_app()
+        app._on_update_result({"kind": "manual_update", "latest": "1.99.2",
+                               "message": "m", "manual_url": RELEASES})
+        self.assertNotIn(".exe", app.dialog.call_args.args[2])
+        with mock.patch.object(app, "visit") as visit:
+            dict(app.dialog.call_args.args[3])["공식 릴리스 페이지 열기"]()
+        visit.assert_called_once_with(RELEASES.replace("/latest", "/tag/v1.99.2"))
+
+    def test_missing_metadata_is_not_a_network_failure(self):
+        from urllib.error import HTTPError
+
+        for status, reason in ((404, "metadata_unpublished"), (410, "metadata_unpublished"),
+                               (503, "server_error")):
+            results = []
+            exc = HTTPError(gui.VERSION_INFO_URL, status, "unavailable", {}, None)
+            with mock.patch.object(ssak_update, "fetch_version_json", side_effect=exc):
+                worker = ssak_update.check_for_update(gui.APP_VERSION, gui.VERSION_INFO_URL, results.append)
+                worker.join(timeout=3)
+            self.assertEqual(len(results), 1)
+            self.assertEqual(results[0]["reason"], reason)
+            self.assertNotIn("인터넷 연결", results[0]["message"])
+            self.assertFalse(results[0]["manual_url"])
 
     def test_failure_offers_page_and_retry(self):
         app = make_app()
         app._update_installing = True
-        app._last_update_info = {"manual_url": RELEASES}
+        app._last_update_info = {"manual_url": RELEASES, "latest": "1.99.2"}
         app._on_update_flow_state("failed", {"code": "hash_mismatch", "message": "받은 파일이 달라요."})
         self.assertFalse(app._update_installing)
         self.assertEqual(labels(app), ["공식 릴리스 페이지 열기", "다시 시도", "닫기"])
@@ -267,7 +288,7 @@ class UpdateTest(unittest.TestCase):
             controller = update_controller.UpdateController(
                 "1.0.1", ROOT / "no-such-cache", lambda fn: fn(), busy_reason=lambda: gui.App._update_busy_reason(app),
                 run_async=lambda fn: None)
-            self.assertIn(text, controller.start("1.0.2"))
+            self.assertIn(text, controller.start("1.99.2"))
             self.assertIn(text, controller.confirm_install())
             self.assertIn(text, controller.resume())
 
@@ -278,7 +299,7 @@ class UpdateTest(unittest.TestCase):
         self.assertIn("업데이트했어요", app.status_var.value)
         app = make_app()
         app._update.announce_outcome.return_value = "unfinished"
-        app._update.unfinished = "1.0.2"
+        app._update.unfinished = "1.99.2"
         app.root.after.side_effect = lambda ms, fn: fn()
         gui.App._announce_update_outcome(app)
         self.assertEqual(labels(app), ["나중에", "공식 릴리스 페이지 열기", "다시 설치하기"])
@@ -314,7 +335,7 @@ class UpdateTest(unittest.TestCase):
 
     def test_notice_waits_for_analysis(self):
         app = make_app(running=True)
-        app._on_update_result({"kind": "new_version", "latest": "1.0.2", "manual_url": RELEASES})
+        app._on_update_result({"kind": "new_version", "latest": "1.99.2", "manual_url": RELEASES})
         app.dialog.assert_not_called()
         app.result["segments"] = [("C", 0, 1)]
         app.finish()

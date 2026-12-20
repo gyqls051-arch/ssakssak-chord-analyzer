@@ -128,6 +128,14 @@ def is_allowed_release_url(url) -> bool:
     return url == RELEASES_URL or bool(_RELEASE_URL_RE.fullmatch(url))
 
 
+def newer_release_page(version):
+    """확인한 새 버전의 태그에만 연결해 기존 판으로 잘못 안내하지 않는다."""
+    if (isinstance(version, str) and re.fullmatch(r"[0-9]{1,6}(?:\.[0-9]{1,6}){2}", version)
+            and ssak_update.compare_versions(version, APP_VERSION) > 0):
+        return f"{RELEASES_URL.rsplit('/', 1)[0]}/tag/v{version}"
+    return None
+
+
 def is_allowed_url(url) -> bool:
     """앱이 여는 주소는 OFFCUT 공식 사이트, 이 앱의 공식 릴리스 페이지, 문제 보내기 페이지뿐이다."""
     if _has_unsafe_url_chars(url):
@@ -3045,14 +3053,6 @@ class App:
         elif kind == "uptodate" and requested:
             self.status_var.set(f"최신 버전입니다 (v{APP_VERSION})")
 
-    def _update_file_hint(self) -> str:
-        """수동 안내에서 지금 쓰는 판에 맞는 받을 파일을 알려 준다."""
-        if update_product.install_kind() == "installed":
-            return ("설치판을 쓰고 계십니다. 공식 릴리스 페이지에서 SsakSsakChordAnalyzer-Setup.exe "
-                    "파일을 받아 실행해 주세요.")
-        return ("무설치판을 쓰고 계십니다. 공식 릴리스 페이지에서 SsakSsakChordAnalyzer-Portable.zip "
-                "파일을 받아 압축을 풀어 바꿔 주세요.")
-
     def _failure_note(self) -> str:
         if self._killswitch is None:
             return "현재 앱은 계속 사용할 수 있습니다."
@@ -3087,10 +3087,11 @@ class App:
                 parts.append("\n".join(hints))
         if note:
             parts.append(note)
-        parts.append(self._update_file_hint())
         buttons = []
-        url = d.get("manual_url")
-        if is_allowed_release_url(url):
+        url = newer_release_page(latest)
+        if (url and d.get("kind") in ("new_version", "manual_update", "force_update", "install_error")
+                and is_allowed_release_url(d.get("manual_url"))):
+            parts.append("이 버전의 배포 페이지에서 제공되는 파일을 확인할 수 있습니다.")
             buttons.append(("공식 릴리스 페이지 열기", lambda u=url: self.visit(u)))
         if retry:
             buttons.append(("다시 시도", self.check_updates))
@@ -3192,10 +3193,11 @@ class App:
                 self._update.forget_signed()
                 self.check_updates()
                 return
-            url = (self._last_update_info or {}).get("manual_url") or ""
+            last_info = self._last_update_info or {}
             message = str(info.get("message") or "업데이트를 마치지 못했어요.")
             self._manual_dialog("업데이트 보류", "업데이트를 설치하지 못했습니다",
-                                {"message": message, "manual_url": url, "kind": "install_error"},
+                                {"message": message, "manual_url": last_info.get("manual_url"),
+                                 "latest": last_info.get("latest"), "kind": "install_error"},
                                 note=self._failure_note(), retry=True)
 
     def _show_ready_dialog(self, info):
@@ -3234,13 +3236,15 @@ class App:
             version = self._update.unfinished
             self._update_target = version
             self.status_var.set(f"v{version} 업데이트가 끝나지 않았어요")
+            buttons = [("나중에", None)]
+            url = newer_release_page(version)
+            if url:
+                buttons.append(("공식 릴리스 페이지 열기", lambda: self.visit(url)))
+            buttons.append(("다시 설치하기", self._resume_update))
             self.root.after(0, lambda: self.dialog(
                 "업데이트가 끝나지 않았어요", f"v{version} 설치가 도중에 멈췄어요",
                 "받아 둔 설치 파일로 다시 설치할 수 있어요. 설치하는 동안 앱이 닫혔다가 다시 열려요. "
-                "최근 분석 결과와 설정은 그대로예요.",
-                [("나중에", None),
-                 ("공식 릴리스 페이지 열기", lambda: self.visit(f"https://github.com/{update_product.REPOSITORY}/releases/latest")),
-                 ("다시 설치하기", self._resume_update)]))
+                "최근 분석 결과와 설정은 그대로예요.", buttons))
 
     def _resume_update(self):
         self.stop_listening()
