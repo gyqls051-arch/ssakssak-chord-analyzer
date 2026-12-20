@@ -81,7 +81,7 @@ def test_manifest_lasts_one_year_and_the_app_accepts_exactly_that(tmp_path):
 @pytest.mark.parametrize("kw", [
     {"version": "1.2"}, {"version": "v1.2.0"}, {"source": "xyz"}, {"source": "B" * 40},
     {"sha256": "z" * 64}, {"sha256": "A" * 64}, {"sha256": "a" * 63},
-    {"size": 10}, {"size": 300 * MB}, {"size": "4096"}, {"days": 0}, {"days": 366}, {"days": 3650},
+    {"size": 10}, {"size": 500 * MB}, {"size": "4096"}, {"days": 0}, {"days": 366}, {"days": 3650},
 ])
 def test_tool_refuses_odd_inputs(kw):
     key, _ = ps.new_keypair()

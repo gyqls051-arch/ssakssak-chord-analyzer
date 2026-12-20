@@ -203,6 +203,6 @@ class UpdateController:
         try:
             updater.launch_installer(found[0], found[1], resume=True, relaunch=relaunch)
         except pu.UpdateError as exc:
-            return pu.FRIENDLY.get(exc.code, pu.FRIENDLY["unknown"]) + " 다운로드 페이지에서 설치 파일을 받아 실행해 주세요."
+            return exc.friendly + " 다운로드 페이지에서 설치 파일을 받아 실행해 주세요."
         self._hold = updater  # 설치 파일 쓰기 잠금을 앱이 끝날 때까지 쥔다
         return ""

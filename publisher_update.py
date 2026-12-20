@@ -26,6 +26,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -47,10 +48,12 @@ except ImportError:  # pragma: no cover
 
 MANIFEST_LIMIT = 16384
 MIN_SIZE = 5 * 1024 * 1024
-MAX_SIZE = 200 * 1024 * 1024
+MAX_SIZE = 400 * 1024 * 1024
 MAX_LIFETIME = 366 * 86400  # 릴리스할 때 한 번 서명하고 1년 동안 쓴다(매일 다시 서명하지 않는다)
 DOWNLOAD_SECONDS = 600
 SPACE_MARGIN = 64 * 1024 * 1024
+INSTALL_GROWTH = 4  # 설치된 폴더 크기의 1/4 만큼 새 버전이 더 커질 수 있다고 보고 남긴다(Inno 는 옛 파일을 먼저 지우지 않는다)
+INSTALLED_SCAN_LIMIT = 200_000
 LAUNCH_CONFIRM_SECONDS = 2.0  # 설치 프로그램이 이 시간 동안 살아 있으면 '실행됐다'고 본다
 OFFICIAL_HOSTS = frozenset({
     "github.com",
@@ -89,18 +92,57 @@ TRANSIENT_CODES = frozenset({"offline", "timeout"})  # 인터넷 문제처럼 �
 class UpdateError(Exception):
     """사람이 읽을 수 있는 코드(code)가 붙은 업데이트 실패."""
 
-    def __init__(self, code: str, detail: str = "") -> None:
+    def __init__(self, code: str, detail: str = "", *, short: tuple[str, int] | None = None) -> None:
         super().__init__(detail or code)
         self.code = code if code in FRIENDLY else "unknown"
         self.detail = detail
+        self.short = short  # 저장 공간이 모자랄 때 (드라이브 이름, 더 필요한 바이트)
 
     @property
     def friendly(self) -> str:
+        if self.short:
+            return f"{FRIENDLY[self.code]} {self.short[0]} 드라이브에 약 {format_bytes(self.short[1])} 더 필요해요. 공간을 비운 뒤 다시 해 주세요."
         return FRIENDLY[self.code]
 
 
 class VerifyError(UpdateError, ValueError):
     """서명·필드·크기·해시 확인 실패(ValueError 로도 잡힌다)."""
+
+
+def format_bytes(count: int) -> str:
+    """더 필요한 크기를 올려서 알아보기 쉽게 적는다(10MB 단위, 1GB 넘으면 GB)."""
+    megabytes = max(10, -(-count // (10 * 1024 * 1024)) * 10)
+    return f"{megabytes / 1024:.1f}GB" if megabytes >= 1024 else f"{megabytes}MB"
+
+
+def installed_size(path) -> int:
+    """지금 설치된 폴더의 크기(바이트). 바로가기·연결 폴더는 따라가지 않는다. 모르면 0."""
+    total = count = 0
+    pending_dirs = [str(path)]
+    while pending_dirs:
+        try:
+            with os.scandir(pending_dirs.pop()) as entries:
+                for entry in entries:
+                    count += 1
+                    if count > INSTALLED_SCAN_LIMIT:
+                        return total
+                    try:
+                        if entry.is_symlink() or getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0) & 1024:
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            pending_dirs.append(entry.path)
+                        else:
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total
+
+
+def _volume(path) -> str:
+    resolved = os.path.abspath(path)
+    return (os.path.splitdrive(resolved)[0] or resolved).lower()
 
 
 def canonical(body) -> bytes:
@@ -351,9 +393,13 @@ def drop_old_downloads(root) -> None:
 
 
 class PublisherUpdater:
-    def __init__(self, current, root, open_url=open_official, *, public_key=None, free_space=None):
+    def __init__(self, current, root, open_url=open_official, *, public_key=None, free_space=None,
+                 install_dir=None, temp_dir=None, installed_bytes=None):
         self.current = current
         self.root = Path(root)
+        self._install_dir = Path(install_dir) if install_dir else Path(sys.executable).parent
+        self._temp_dir = Path(temp_dir) if temp_dir else Path(tempfile.gettempdir())
+        self._installed_bytes = installed_bytes or installed_size
         self.open_url = open_url
         self.public_key = PUBLIC_KEY if public_key is None else public_key
         self._free_space = free_space or (lambda path: shutil.disk_usage(path).free)
@@ -394,10 +440,30 @@ class PublisherUpdater:
         if is_reparse(self.root):
             raise UpdateError("unsafe_install", "Reparse update cache")
 
-    def ensure_space(self, release: VerifiedRelease) -> None:
-        need = release.size + SPACE_MARGIN
-        if self._free_space(self.root) < need:
-            raise UpdateError("disk_full", f"need {need}")
+    def ensure_space(self, release: VerifiedRelease, *, downloaded: bool = False) -> None:
+        """받기 전(downloaded=False)과 설치 직전(True)에 저장 공간을 본다. 모자라면 얼마가 더 필요한지 알리고 시작하지 않는다.
+
+        드라이브마다 따로 센다: 받는 폴더(설치 파일 크기, 받은 뒤에는 0), 설치 폴더(새 버전이 더 커질 몫 = 설치된 크기의 1/4),
+        임시 폴더(설치 프로그램이 풀어 놓는 몫 = 설치 파일 크기). 같은 드라이브면 합치고 여유(SPACE_MARGIN)는 한 번만 얹는다.
+        """
+        parts = [
+            (self.root, 0 if downloaded else release.size),
+            (self._install_dir, self._installed_bytes(self._install_dir) // INSTALL_GROWTH),
+            (self._temp_dir, release.size),
+        ]
+        needs: dict[str, list] = {}
+        for path, amount in parts:
+            if amount > 0:  # 이 드라이브에 새로 쓸 것이 없으면 보지 않는다(받은 뒤의 받는 폴더)
+                slot = needs.setdefault(_volume(path), [path, SPACE_MARGIN])
+                slot[1] += amount
+        for path, need in needs.values():
+            probe = Path(path)
+            while not probe.exists() and probe != probe.parent:
+                probe = probe.parent
+            free = self._free_space(probe)
+            if free < need:
+                label = (os.path.splitdrive(os.path.abspath(path))[0] or str(path)).upper()
+                raise UpdateError("disk_full", f"need {need}, free {free} on {label}", short=(label, need - free))
 
     def download(self, release: VerifiedRelease, cancelled=lambda: False, on_progress=None) -> Path:
         self._guard_root()
@@ -491,6 +557,7 @@ class PublisherUpdater:
         """
         # resume: 끝나지 않은 같은 버전을 다시 설치하는 경우라 '지금 버전보다 높다'는 조건만 뺀다(서명·만료·되돌리기 거부는 그대로)
         release = verify_manifest(release.raw, "0.0.0" if resume else self.current, minimum=self.state().get("highest"), public_key=self.public_key)
+        self.ensure_space(release, downloaded=True)  # 설치 파일은 이미 받아 둔 것이라 설치 폴더·임시 폴더만 본다
         setup = Path(setup)
         if is_reparse(setup.parent) or is_reparse(self.root):
             raise UpdateError("unsafe_install", "Reparse update folder")
@@ -608,7 +675,7 @@ class UpdateSession:
         if code == "cancelled":
             self._put("cancelled")
         else:
-            self._put("failed", {"code": code, "message": FRIENDLY[code], "detail": str(exc)[:300]})
+            self._put("failed", {"code": code, "message": exc.friendly if isinstance(exc, UpdateError) and exc.code == code else FRIENDLY[code], "detail": str(exc)[:300]})
 
     def _download_job(self) -> None:
         try:
