@@ -51,6 +51,9 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(shared["MyAppExeName"], "SsakSsakChordAnalyzer.exe")
         version = re.search(r'APP_VERSION = "([^"]+)"', read("version.py"))[1]
         self.assertEqual(shared["MyAppVersion"], version)
+        verify = read(".github/workflows/release.yml").split("Verify tag matches", 1)[1].split("- name:", 1)[0]
+        self.assertIn("installer.iss", verify)
+        self.assertIn("MyAppVersion", verify)
 
     def test_per_user_korean_shortcuts_and_settings_kept_by_default(self):
         text = iss_text()

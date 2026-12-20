@@ -39,6 +39,8 @@ jobs:
           if ($tag -ne $app) { throw "version mismatch: tag=$tag version.py=$app" }
           $info = (Select-String -Path version_info.txt -Pattern "'ProductVersion','([^']+)'").Matches.Groups[1].Value
           if ($info -ne $app) { throw "version mismatch: version_info.txt=$info version.py=$app" }
+          $iss = (Select-String -Path installer.iss -Pattern '#define MyAppVersion "([^"]+)"').Matches.Groups[1].Value
+          if ($iss -ne $app) { throw "version mismatch: installer.iss=$iss version.py=$app" }
           "APP_VERSION=$app" >> $env:GITHUB_ENV
 
       - name: Install dependencies
