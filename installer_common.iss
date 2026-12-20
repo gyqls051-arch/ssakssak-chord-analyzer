@@ -1,6 +1,6 @@
 ﻿; 싹싹김치 설치본 공용 조각 (Inno Setup 6 / ISPP).
 ; 두 저장소에 같은 사본이 있습니다. 고치면 함께 고쳐야 합니다.
-; 사본 버전: 2 (앱 안 업데이트: 앱 종료 기다리기 · 옛 파일 정리 · 완료 표시 · 앱 다시 켜기)
+; 사본 버전: 3 (앱 안 업데이트: 앱 종료 기다리기 · 완료 표시 · 앱 다시 켜기 · 소유권 해시 유지 · 링크 차단)
 ; 이 파일을 쓰는 installer.iss 에서 다음을 먼저 정의한다.
 ;   MyAppId, MyAppName, MyDirName, MyOutputBaseFilename, MyAppUserModelID, MySettingsDirName,
 ;   MyAppVersion, MyAppExeName, MyRepoURL, MyDataName, MyDistDir(dist 아래 앱 폴더 이름), MyAppMutex(앱의 단일 실행 잠금 이름, 'Local\...')
@@ -52,9 +52,6 @@ Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
   #error dist\{#MyDistDir}\keep-list.txt 가 없습니다. make_keep_list.py 를 먼저 돌리세요.
 #endif
 
-[UninstallDelete]
-Type: files; Name: "{app}\install-complete.txt"
-
 ; 시험용 설치 파일(TestHarness)은 바로 가기·자동 실행을 만들지 않는다.
 #ifndef TestHarness
 [Tasks]
@@ -69,6 +66,22 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{#MyAppName} 지금 실행"; Fl
 #endif
 
 [Code]
+var
+  SsakBackupDir: String;
+  SsakManifestCount: Integer;
+  SsakManifest: TArrayOfString;
+
+const
+  SSAK_MANIFEST_NAME = '.ssak-owned-files.txt';
+
+function GetFileAttributesW(lpFileName: String): DWORD; external 'GetFileAttributesW@kernel32.dll stdcall';
+const
+  SSAK_INVALID_ATTR = $FFFFFFFF;
+
+function PrepareTransitionBackup(const AppDir: String): String; forward;
+procedure WriteOwnedManifest(const AppDir: String); forward;
+procedure RemoveOwnedInstalledFiles(const AppDir: String); forward;
+
 // 앱 안 업데이트로 떠 있는 설치 프로그램은 앱이 아직 끝나지 않았을 수 있다(앱은 설치 프로그램이 뜬 것을 확인한 뒤에 끝난다).
 // 앱이 끝나기를 최대 60초 기다린 뒤 시작한다. 직접 설치할 때(/RELAUNCH 없음)는 기다리지 않는다.
 function InitializeSetup(): Boolean;
@@ -116,7 +129,14 @@ begin
     Exit;
   SaveStringToFile(ExpandConstant('{app}\install-complete.txt'), '{#MyAppVersion}', False);
   Log('InstallMarker: install-complete.txt written ({#MyAppVersion})');
+  WriteOwnedManifest(ExpandConstant('{app}'));
   RelaunchApp();
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+    RemoveOwnedInstalledFiles(ExpandConstant('{app}'));
 end;
 
 // 설치 폴더의 그 실행 파일 하나가 실행 중일 때만 정상 종료(창 닫기)를 요청한다.
@@ -203,14 +223,389 @@ begin
     Result := (Value <> '') and PathSame(NormalizedDir(ExtractFileDir(RemoveQuotes(Value))), NormalizedDir(Dir));
 end;
 
+function BackupBaseDir: String;
+begin
+#ifdef TestBackupDir
+  Result := '{#TestBackupDir}';
+#else
+  Result := AddBackslash(ExpandConstant('{localappdata}')) + 'SsakKimchi\InstallBackup';
+#endif
+end;
+
+function PathChainHasReparse(const Path: String): Boolean;
+var
+  Cur, Parent: String;
+  Attr: DWORD;
+begin
+  Result := False;
+  Cur := RemoveBackslashUnlessRoot(Trim(Path));
+  while Cur <> '' do
+  begin
+    if DirExists(Cur) or FileExists(Cur) then
+    begin
+      Attr := GetFileAttributesW(Cur);
+      if Attr = SSAK_INVALID_ATTR then
+      begin
+        Result := True;
+        Exit;
+      end;
+      if (Attr and FILE_ATTRIBUTE_REPARSE_POINT) <> 0 then
+      begin
+        Result := True;
+        Exit;
+      end;
+    end;
+    Parent := ExtractFileDir(Cur);
+    if (Parent = Cur) or (Parent = '') then
+      Break;
+    Cur := Parent;
+  end;
+end;
+
+function TreeHasReparse(const Dir: String): Boolean;
+var
+  R: TFindRec;
+  Child: String;
+begin
+  Result := False;
+  if not FindFirst(AddBackslash(Dir) + '*', R) then
+    Exit;
+  try
+    repeat
+      if (R.Name <> '.') and (R.Name <> '..') then
+      begin
+        if (R.Attributes and FILE_ATTRIBUTE_REPARSE_POINT) <> 0 then
+        begin
+          Result := True;
+          Exit;
+        end;
+        if (R.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
+        begin
+          Child := AddBackslash(Dir) + R.Name;
+          if TreeHasReparse(Child) then
+          begin
+            Result := True;
+            Exit;
+          end;
+        end;
+      end;
+    until not FindNext(R);
+  finally
+    FindClose(R);
+  end;
+end;
+
+function CopyBackupTree(const Src, Dst: String): Boolean;
+var
+  R: TFindRec;
+  S, D: String;
+begin
+  Result := False;
+  if not ForceDirectories(Dst) then
+    Exit;
+  if FindFirst(AddBackslash(Src) + '*', R) then
+  begin
+    try
+      repeat
+        if (R.Name <> '.') and (R.Name <> '..') then
+        begin
+          if (R.Attributes and FILE_ATTRIBUTE_REPARSE_POINT) <> 0 then
+            Exit;
+          S := AddBackslash(Src) + R.Name;
+          D := AddBackslash(Dst) + R.Name;
+          if (R.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
+          begin
+            if not CopyBackupTree(S, D) then
+              Exit;
+          end
+          else if not FileCopy(S, D, False) then
+            Exit;
+        end;
+      until not FindNext(R);
+    finally
+      FindClose(R);
+    end;
+  end;
+  Result := True;
+end;
+
+function PrepareTransitionBackup(const AppDir: String): String;
+var
+  Base, Stamp, Candidate, Info: String;
+  I: Integer;
+begin
+  Result := '';
+  SsakBackupDir := '';
+  if (not DirExists(AppDir)) or (not DirHasEntries(AppDir)) then
+    Exit;
+  Base := BackupBaseDir;
+  if PathChainHasReparse(Base) then
+  begin
+    Result := '백업 경로에 링크(정션)가 있어 기존 파일을 안전하게 보관할 수 없습니다. 지원 안내를 확인해 주세요.';
+    Exit;
+  end;
+  if not ForceDirectories(Base) then
+  begin
+    Result := '기존 파일을 백업할 폴더를 만들지 못해 설치를 멈췄습니다. 설치 폴더의 파일을 먼저 다른 위치에 복사해 주세요.';
+    Exit;
+  end;
+  if PathChainHasReparse(Base) then
+  begin
+    Result := '백업 경로에 링크(정션)가 있어 기존 파일을 안전하게 보관할 수 없습니다. 지원 안내를 확인해 주세요.';
+    Exit;
+  end;
+  Stamp := GetDateTimeString('yyyymmddhhnnss', '-', '_');
+  Candidate := AddBackslash(Base) + 'inno-' + Stamp;
+  I := 1;
+  while DirExists(Candidate) do
+  begin
+    Inc(I);
+    Candidate := AddBackslash(Base) + 'inno-' + Stamp + '-' + IntToStr(I);
+  end;
+  if not CopyBackupTree(AppDir, AddBackslash(Candidate) + 'files') then
+  begin
+    Result := '기존 파일을 백업하지 못해 설치를 멈췄습니다. 설치 폴더의 파일을 먼저 다른 위치에 복사해 주세요.';
+    Exit;
+  end;
+  Info := '이 폴더는 설치 전 기존 설치 폴더의 파일을 그대로 복사한 백업입니다.' + #13#10 +
+    '설치가 실패하거나 원래 파일이 필요하면 files 폴더의 내용을 설치 폴더로 되돌려 놓으세요.' + #13#10 +
+    '원래 설치 폴더: ' + AppDir + #13#10;
+  SaveStringToFile(AddBackslash(Candidate) + 'README.txt', Info, False);
+  Log('SsakBackupDir=' + Candidate);
+  SsakBackupDir := Candidate;
+end;
+
+function IsUninstallerFile(const Rel: String): Boolean;
+var
+  Low: String;
+begin
+  Low := LowerCase(Rel);
+  Result := (Pos('\\', Low) = 0) and (Copy(Low, 1, 5) = 'unins')
+    and ((ExtractFileExt(Low) = '.exe') or (ExtractFileExt(Low) = '.dat'));
+end;
+
+function IsSafeRelativePath(const Rel: String): Boolean;
+var
+  Rest, Seg: String;
+  P: Integer;
+begin
+  Result := False;
+  if (Rel = '') or (Rel[1] = '\') or (Rel[1] = '/') or (Pos(':', Rel) > 0) then
+    Exit;
+  Rest := Rel;
+  while Rest <> '' do
+  begin
+    P := Pos('\', Rest);
+    if P = 0 then
+    begin
+      Seg := Rest;
+      Rest := '';
+    end
+    else
+    begin
+      Seg := Copy(Rest, 1, P - 1);
+      Rest := Copy(Rest, P + 1, Length(Rest));
+    end;
+    if (Seg = '') or (Seg = '.') or (Seg = '..') then
+      Exit;
+  end;
+  Result := True;
+end;
+
+procedure AddManifestLine(const Rel, Hash: String);
+begin
+  SetArrayLength(SsakManifest, SsakManifestCount + 1);
+  SsakManifest[SsakManifestCount] := Rel + #9 + Hash;
+  Inc(SsakManifestCount);
+end;
+
+procedure ScanOwnedFiles(const Dir, RelDir, BackupFilesDir: String);
+var
+  R: TFindRec;
+  Rel, Full, BFull, Hash, BHash: String;
+begin
+  if not FindFirst(AddBackslash(Dir) + '*', R) then
+    Exit;
+  try
+    repeat
+      if (R.Name <> '.') and (R.Name <> '..') then
+      begin
+        if RelDir = '' then
+          Rel := R.Name
+        else
+          Rel := RelDir + '\' + R.Name;
+        Full := AddBackslash(Dir) + R.Name;
+        if (R.Attributes and FILE_ATTRIBUTE_REPARSE_POINT) <> 0 then
+          Log('Manifest: skipped link ' + Rel)
+        else if (R.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
+          ScanOwnedFiles(Full, Rel, BackupFilesDir)
+        else if not ((RelDir = '') and ((CompareText(R.Name, SSAK_MANIFEST_NAME) = 0) or IsUninstallerFile(R.Name))) then
+        begin
+          Hash := LowerCase(GetSHA256OfFile(Full));
+          if Hash = '' then
+            Log('Manifest: unreadable ' + Rel)
+          else
+          begin
+            if BackupFilesDir = '' then
+              AddManifestLine(Rel, Hash)
+            else
+            begin
+              BFull := AddBackslash(BackupFilesDir) + Rel;
+              if not FileExists(BFull) then
+                AddManifestLine(Rel, Hash)
+              else
+              begin
+                BHash := LowerCase(GetSHA256OfFile(BFull));
+                if BHash <> Hash then
+                  AddManifestLine(Rel, Hash);
+              end;
+            end;
+          end;
+        end;
+      end;
+    until not FindNext(R);
+  finally
+    FindClose(R);
+  end;
+end;
+
+procedure WriteOwnedManifest(const AppDir: String);
+var
+  ManifestPath, BackupFilesDir, Content: String;
+  I: Integer;
+begin
+  ManifestPath := AddBackslash(AppDir) + SSAK_MANIFEST_NAME;
+  if PathChainHasReparse(AppDir) or TreeHasReparse(AppDir) then
+  begin
+    Log('Manifest: skipped because of reparse point');
+    Exit;
+  end;
+  if SsakBackupDir <> '' then
+    BackupFilesDir := AddBackslash(SsakBackupDir) + 'files'
+  else
+    BackupFilesDir := '';
+  SetArrayLength(SsakManifest, 1);
+  SsakManifest[0] := '# ssak-owned-v1';
+  SsakManifestCount := 1;
+  ScanOwnedFiles(AppDir, '', BackupFilesDir);
+  Content := '';
+  for I := 0 to SsakManifestCount - 1 do
+    Content := Content + SsakManifest[I] + #13#10;
+  if not SaveStringToFile(ManifestPath, Content, False) then
+    Log('Manifest: write failed');
+end;
+
+procedure RemoveEmptyDirs(const Dir: String);
+var
+  R: TFindRec;
+  HasEntries: Boolean;
+begin
+  if not FindFirst(AddBackslash(Dir) + '*', R) then
+    Exit;
+  try
+    repeat
+      if (R.Name <> '.') and (R.Name <> '..') then
+      begin
+        if ((R.Attributes and FILE_ATTRIBUTE_REPARSE_POINT) = 0)
+          and ((R.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0) then
+          RemoveEmptyDirs(AddBackslash(Dir) + R.Name);
+      end;
+    until not FindNext(R);
+  finally
+    FindClose(R);
+  end;
+  HasEntries := False;
+  if FindFirst(AddBackslash(Dir) + '*', R) then
+  begin
+    try
+      repeat
+        if (R.Name <> '.') and (R.Name <> '..') then
+          HasEntries := True;
+      until HasEntries or (not FindNext(R));
+    finally
+      FindClose(R);
+    end;
+  end;
+  if not HasEntries then
+    RemoveDir(Dir);
+end;
+
+procedure RemoveOwnedInstalledFiles(const AppDir: String);
+var
+  Lines: TArrayOfString;
+  I, P: Integer;
+  Line, Rel, Hash, Full, ManifestPath: String;
+begin
+  ManifestPath := AddBackslash(AppDir) + SSAK_MANIFEST_NAME;
+  if (not FileExists(ManifestPath)) or PathChainHasReparse(ManifestPath) then
+    Exit;
+  if not LoadStringsFromFile(ManifestPath, Lines) then
+  begin
+    Log('Uninstall: manifest unreadable; files kept');
+    Exit;
+  end;
+  if (GetArrayLength(Lines) = 0) or (Lines[0] <> '# ssak-owned-v1') then
+  begin
+    Log('Uninstall: manifest header mismatch; files kept');
+    Exit;
+  end;
+  for I := 1 to GetArrayLength(Lines) - 1 do
+  begin
+    Line := Lines[I];
+    if Trim(Line) = '' then
+      Continue;
+    P := Pos(#9, Line);
+    if P <= 0 then
+      Continue;
+    Rel := Copy(Line, 1, P - 1);
+    Hash := LowerCase(Copy(Line, P + 1, Length(Line)));
+    if (not IsSafeRelativePath(Rel)) or (Length(Hash) <> 64) then
+    begin
+      Log('Uninstall: bad manifest entry');
+      Continue;
+    end;
+    Full := AddBackslash(AppDir) + Rel;
+    if PathChainHasReparse(Full) then
+    begin
+      Log('Uninstall: kept linked path ' + Rel);
+      Continue;
+    end;
+    if FileExists(Full) and (not DirExists(Full)) then
+    begin
+      if LowerCase(GetSHA256OfFile(Full)) = Hash then
+      begin
+        if not DeleteFile(Full) then
+          Log('Uninstall: failed to delete ' + Rel);
+      end
+      else
+        Log('Uninstall: kept changed file ' + Rel);
+    end;
+  end;
+  if not PathChainHasReparse(ManifestPath) then
+    DeleteFile(ManifestPath);
+  if not PathChainHasReparse(AppDir) then
+    RemoveEmptyDirs(AppDir);
+end;
+
 // 설치 폴더가 비어 있거나 이 앱이 먼저 설치한 폴더일 때만 허용한다.
-// 다른 파일이 있는 폴더에는 설치하지 않으므로 사용자 파일을 덮어쓰거나 제거 때 지우지 않는다.
+// 다른 파일이 있는 폴더에는 설치하지 않고, 링크(정션)는 따라가지 않는다.
+// 덮어쓰기 전 기존 파일은 백업하고, 제거는 해시가 일치하는 소유 파일만 지운다.
 function CheckInstallDir(const Dir: String): String;
 begin
   Result := '';
   if IsSystemDir(Dir) then
   begin
     Result := '이 폴더에는 설치할 수 없습니다. 새 폴더를 선택해 주세요.';
+    Exit;
+  end;
+  if PathChainHasReparse(Dir) then
+  begin
+    Result := '설치 경로에 링크(정션)가 포함되어 있어 안전하게 설치할 수 없습니다. 다른 폴더를 선택해 주세요.';
+    Exit;
+  end;
+  if DirExists(Dir) and TreeHasReparse(Dir) then
+  begin
+    Result := '설치 폴더 안에 링크(정션)가 있어 안전하게 설치할 수 없습니다. 링크를 분리한 뒤 다시 시도해 주세요.';
     Exit;
   end;
   if DirExists(Dir) and DirHasEntries(Dir) and (not InstalledByUs(Dir)) then
@@ -247,15 +642,19 @@ begin
     Result := Problem;
     Exit;
   end;
-  if not FileExists(AddBackslash(AppDir) + '{#MyAppExeName}') then
-    Exit;
-  Launched := RunCloseScript(AppDir, ResultCode);
-  if Launched and (ResultCode = 0) then
-    Exit;
-  if Launched and (ResultCode = 2) then
-    Result := '{#MyAppName}가 실행 중입니다. 앱을 닫은 뒤 다시 설치해 주세요.'
-  else
-    Result := '실행 중인 {#MyAppName}를 확인하지 못했습니다. 앱을 닫은 뒤 다시 설치해 주세요.';
+  if FileExists(AddBackslash(AppDir) + '{#MyAppExeName}') then
+  begin
+    Launched := RunCloseScript(AppDir, ResultCode);
+    if not (Launched and (ResultCode = 0)) then
+    begin
+      if Launched and (ResultCode = 2) then
+        Result := '{#MyAppName}가 실행 중입니다. 앱을 닫은 뒤 다시 설치해 주세요.'
+      else
+        Result := '실행 중인 {#MyAppName}를 확인하지 못했습니다. 앱을 닫은 뒤 다시 설치해 주세요.';
+      Exit;
+    end;
+  end;
+  Result := PrepareTransitionBackup(AppDir);
 end;
 
 // 설정 폴더에도 사용자가 저장한 영상이 있을 수 있다. 제거 시에도 그대로 둔다.

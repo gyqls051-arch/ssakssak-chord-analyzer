@@ -39,12 +39,12 @@
 #include "installer_common.iss"
 
 [Files]
-Source: "dist\{#MyDistDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "dist\{#MyDistDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs uninsneveruninstall
 ; 라이선스·제3자 고지·소스 안내는 설치 폴더에도 함께 둔다.
-Source: "LICENSE"; DestDir: "{app}"; Flags: ignoreversion
-Source: "THIRD_PARTY_LICENSES.md"; DestDir: "{app}"; Flags: ignoreversion
-Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion
-Source: "dist\THIRD_PARTY_LICENSES_FULL.txt"; DestDir: "{app}"; Flags: ignoreversion
-Source: "licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "fonts\LICENSE"; DestDir: "{app}\fonts"; Flags: ignoreversion
-Source: "assets\brand\LUCIDE-LICENSE.txt"; DestDir: "{app}\assets\brand"; Flags: ignoreversion
+Source: "LICENSE"; DestDir: "{app}"; Flags: ignoreversion uninsneveruninstall
+Source: "THIRD_PARTY_LICENSES.md"; DestDir: "{app}"; Flags: ignoreversion uninsneveruninstall
+Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion uninsneveruninstall
+Source: "dist\THIRD_PARTY_LICENSES_FULL.txt"; DestDir: "{app}"; Flags: ignoreversion uninsneveruninstall
+Source: "licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion recursesubdirs createallsubdirs uninsneveruninstall
+Source: "fonts\LICENSE"; DestDir: "{app}\fonts"; Flags: ignoreversion uninsneveruninstall
+Source: "assets\brand\LUCIDE-LICENSE.txt"; DestDir: "{app}\assets\brand"; Flags: ignoreversion uninsneveruninstall
