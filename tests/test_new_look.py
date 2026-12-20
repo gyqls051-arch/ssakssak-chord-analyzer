@@ -255,7 +255,8 @@ class PackageTest(unittest.TestCase):
         self.assertIn(f"'ProductName','{ui_kit.APP_NAME}'", info)
         self.assertIn(f"'InternalName','{ui_kit.APP_NAME}'", info)
         source = (ROOT / "gui.py").read_text(encoding="utf-8")
-        self.assertIn('"SsakSsakChordAnalyzer.exe", "portable", ui_kit.APP_NAME', source)
+        import update_product
+        self.assertEqual(update_product.EXE_NAME, "SsakSsakChordAnalyzer.exe")
         for default in ("messagebox", "Malgun", "TkDefaultFont"):
             self.assertNotIn(default, source)
 

@@ -1,9 +1,9 @@
 ﻿; 싹싹김치 설치본 공용 조각 (Inno Setup 6 / ISPP).
 ; 두 저장소에 같은 사본이 있습니다. 고치면 함께 고쳐야 합니다.
-; 사본 버전: 1
+; 사본 버전: 2 (앱 안 업데이트: 앱 종료 기다리기 · 옛 파일 정리 · 완료 표시 · 앱 다시 켜기)
 ; 이 파일을 쓰는 installer.iss 에서 다음을 먼저 정의한다.
 ;   MyAppId, MyAppName, MyDirName, MyOutputBaseFilename, MyAppUserModelID, MySettingsDirName,
-;   MyAppVersion, MyAppExeName, MyRepoURL, MyDataName
+;   MyAppVersion, MyAppExeName, MyRepoURL, MyDataName, MyDistDir(dist 아래 앱 폴더 이름), MyAppMutex(앱의 단일 실행 잠금 이름, 'Local\...')
 ; 시험 빌드는 /DTestBuild=1, 서명 빌드는 /DSigned=1 과 /Sssak=<서명 명령> 을 넘긴다.
 ; ※ 한글이 깨지지 않도록 이 파일은 UTF-8(BOM)으로 저장한다.
 
@@ -47,6 +47,15 @@ SignedUninstaller=yes
 [Languages]
 Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
 
+; 옛 _internal 을 설치 전에 지우지 않는다: 새 파일을 다 놓은 뒤, 새 판 keep-list.txt 에 없는 옛 파일만 [Code] 가 정리한다.
+; 도중에 실패해도 옛 파일이 남아 있고, 같은 설치 파일을 다시 실행하면 정상으로 돌아온다. keep-list.txt 는 make_keep_list.py 가 만든다.
+#if !FileExists("dist\" + MyDistDir + "\keep-list.txt")
+  #error dist\{#MyDistDir}\keep-list.txt 가 없습니다. make_keep_list.py 를 먼저 돌리세요.
+#endif
+
+[UninstallDelete]
+Type: files; Name: "{app}\install-complete.txt"
+
 ; 시험용 설치 파일(TestHarness)은 바로 가기·자동 실행을 만들지 않는다.
 #ifndef TestHarness
 [Tasks]
@@ -61,6 +70,105 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{#MyAppName} 지금 실행"; Fl
 #endif
 
 [Code]
+// 앱 안 업데이트로 떠 있는 설치 프로그램은 앱이 아직 끝나지 않았을 수 있다(앱은 설치 프로그램이 뜬 것을 확인한 뒤에 끝난다).
+// 앱이 끝나기를 최대 60초 기다린 뒤 시작한다. 직접 설치할 때(/RELAUNCH 없음)는 기다리지 않는다.
+function InitializeSetup(): Boolean;
+var
+  Waited: Integer;
+begin
+  Result := True;
+  if ExpandConstant('{param:RELAUNCH|}') <> '' then
+  begin
+    Waited := 0;
+    while CheckForMutexes('{#MyAppMutex}') and (Waited < 60000) do
+    begin
+      Sleep(250);
+      Waited := Waited + 250;
+    end;
+  end;
+end;
+
+// 앱 안 업데이트일 때만(/RELAUNCH 가 있을 때) 앱을 다시 켠다. 반드시 완료 표시를 쓴 뒤에 부른다.
+// Inno 는 [Run] 을 ssPostInstall 보다 먼저 하므로 [Run] 으로는 이 순서를 지킬 수 없다.
+procedure RelaunchApp();
+var
+  Mode, Args: String;
+  ResultCode: Integer;
+begin
+  Mode := ExpandConstant('{param:RELAUNCH|}');
+  if (Mode <> 'normal') and (Mode <> 'minimized') then
+    Exit;
+  Args := '';
+  if Mode = 'minimized' then
+    Args := '--minimized';
+  Log('RelaunchApp: starting the app (mode ' + Mode + ')');
+  Exec(ExpandConstant('{app}\{#MyAppExeName}'), Args, '', SW_SHOWNORMAL, ewNoWait, ResultCode);
+end;
+
+// 새 파일을 다 놓은 뒤, keep-list.txt 에 없는 _internal 안 옛 파일만 지운다. 목록이 없거나 너무 짧으면 아무것도 지우지 않는다.
+procedure SweepStale(const Dir, Prefix: String; Keep: TStringList);
+var
+  FindRec: TFindRec;
+  Name, Rel: String;
+begin
+  if not FindFirst(Dir + '\*', FindRec) then
+    Exit;
+  try
+    repeat
+      if (FindRec.Name = '.') or (FindRec.Name = '..') then
+        Continue;
+      Name := FindRec.Name;
+      Rel := Lowercase(Prefix + Name);
+      if FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY <> 0 then
+      begin
+        if FindRec.Attributes and FILE_ATTRIBUTE_REPARSE_POINT = 0 then
+        begin
+          SweepStale(Dir + '\' + Name, Rel + '\', Keep);
+          RemoveDir(Dir + '\' + Name);  // 비어 있을 때만 지워진다
+        end;
+      end
+      else if Keep.IndexOf(Rel) < 0 then
+        DeleteFile(Dir + '\' + Name);
+    until not FindNext(FindRec);
+  finally
+    FindClose(FindRec);
+  end;
+end;
+
+// 완료 표시(install-complete.txt, 안의 글자는 버전): 설치를 시작할 때 지우고, 모든 파일을 놓고 옛 파일 정리까지 마친 맨 끝에만 쓴다.
+// 도중에 멈춘 설치에는 이 표시가 없으므로 앱은 버전 숫자만 맞아도 '업데이트했어요'라고 하지 않고 받은 설치 파일도 지우지 않는다.
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Keep: TStringList;
+  ListPath: String;
+begin
+  if CurStep = ssInstall then
+  begin
+    DeleteFile(ExpandConstant('{app}\install-complete.txt'));
+    Exit;
+  end;
+  if CurStep <> ssPostInstall then
+    Exit;
+  ListPath := ExpandConstant('{app}\keep-list.txt');
+  if FileExists(ListPath) then
+  begin
+    Keep := TStringList.Create;
+    try
+      Keep.Sorted := True;
+      Keep.Duplicates := dupIgnore;
+      Keep.CaseSensitive := False;
+      Keep.LoadFromFile(ListPath);
+      if Keep.Count >= 50 then
+        SweepStale(ExpandConstant('{app}\_internal'), '', Keep);
+    finally
+      Keep.Free;
+    end;
+  end;
+  SaveStringToFile(ExpandConstant('{app}\install-complete.txt'), '{#MyAppVersion}', False);
+  Log('InstallMarker: install-complete.txt written ({#MyAppVersion})');
+  RelaunchApp();
+end;
+
 // 설치 폴더의 그 실행 파일 하나가 실행 중일 때만 정상 종료(창 닫기)를 요청한다.
 // 경로는 명령 문자열에 이어 붙이지 않고 작업 폴더(WorkingDir)로 넘긴다.
 // 강제 종료하지 않으며, 닫히지 않으면 안내하고 설치를 멈춘다.

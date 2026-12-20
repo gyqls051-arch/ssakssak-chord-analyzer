@@ -15,7 +15,6 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-import ssak_installer
 import ssak_update
 
 fake_analyze = types.ModuleType("analyze")
@@ -50,7 +49,13 @@ def make_app(running=False):
     app._cancel = threading.Event()
     app._update_installing = app._update_requested = False
     app._pending_update = None
-    app._update_client = mock.Mock()
+    app._update = mock.Mock()
+    app._ui_calls = queue.Queue()
+    app._update.usable_for.return_value = False
+    app._update.signed_result.return_value = None
+    app._killswitch = None
+    app._last_update_info = None
+    app._update_target = ""
     app.status_var, app.path_var, app.progress = Var(), Var(), {}
     app.scale = 1.0
     for name in ("open_btn", "analyze_btn", "cancel_btn", "doc_btn", "image_btn", "midi_btn",
@@ -151,57 +156,66 @@ class UrlTest(unittest.TestCase):
 
 
 class UpdateTest(unittest.TestCase):
-    def test_check_passes_client_for_preflight(self):
+    def test_check_does_not_use_installer_client(self):
         app = make_app()
         with mock.patch.object(ssak_update, "check_for_update") as check:
             app.check_updates()
-        self.assertIs(check.call_args.kwargs["client"], app._update_client)
+        self.assertNotIn("client", check.call_args.kwargs)
 
-    def test_new_version_passes_tag_and_hash(self):
+    def test_page_mode_new_version_opens_release_page_only(self):
+        """공개 키가 비어 있는 동안(페이지 열기 방식)에는 내려받기를 시작하지 않고 안내만 한다."""
         for kind in ("new_version", "force_update"):
             app = make_app()
-            app._on_update_result({"kind": kind, "latest": "1.0.2", "release_tag": "v1.0.2", "sha256": "a" * 64})
-            app._update_client.begin.assert_called_once_with("1.0.2", release_tag="v1.0.2", sha256="a" * 64)
+            app._on_update_result({"kind": kind, "latest": "1.0.2", "release_tag": "v1.0.2",
+                                   "manual_url": RELEASES})
+            app._update.start.assert_not_called()
+            self.assertIn("공식 릴리스 페이지 열기", labels(app))
+            self.assertNotIn(gui.App.UPDATE_LABEL, labels(app))
 
-    def test_call_matches_real_client_signature(self):
-        with mock.patch.object(ssak_installer.Client, "_run"):
-            client = ssak_installer.Client(
-                ssak_installer.Config("ssakssak-chord-analyzer", "x.exe", "portable", "x"), "1.0.1", print)
-            app = make_app()
-            app._update_client = client
-            app._on_update_result({"kind": "new_version", "latest": "1.0.2", "release_tag": "v1.0.2", "sha256": ""})
-            client.worker.join(5)
-        self.assertEqual(client.state, "preparing")
-
-    def test_unsigned_app_gets_reason_and_release_button(self):
-        """원격 정보부터 안내창까지: 서명 없는 앱은 내려받지 않고 수동 안내로 간다."""
+    def test_signed_installed_build_offers_update_button(self):
         app = make_app()
-        app._update_client = ssak_installer.Client(
-            ssak_installer.Config("ssakssak-chord-analyzer", "x.exe", "portable", "x"), "1.0.1", print)
-        unsigned = ssak_installer.UpdateError("x", reason="unsigned_current")
-        with mock.patch.object(ssak_update, "fetch_version_json", return_value={"latest_version": "1.0.2"}), \
-                mock.patch.object(ssak_installer, "_current_signer", side_effect=unsigned), \
-                mock.patch.object(app._update_client, "begin") as begin:
-            ssak_update.check_for_update("1.0.1", gui.VERSION_INFO_URL, app._update_results.put,
-                                         client=app._update_client).join(5)
-            app._on_update_result(app._update_results.get_nowait())
-        begin.assert_not_called()
-        _, heading, body, buttons = app.dialog.call_args.args
-        self.assertIn("1.0.2", heading)
-        self.assertIn("디지털 서명이 없어", body)
-        with mock.patch.object(gui.webbrowser, "open", return_value=True) as browser:
-            dict(buttons)["공식 릴리스 페이지 열기"]()
-        browser.assert_called_once_with(RELEASES)
+        app._update.signed_result.return_value = object()
+        app._update.usable_for.return_value = True
+        with mock.patch.object(gui, "in_app_update_available", return_value=True):
+            app._on_update_result({"kind": "new_version", "latest": "1.0.2", "manual_url": RELEASES})
+        self.assertIn(gui.App.UPDATE_LABEL, labels(app))
+        dict(app.dialog.call_args.args[3])[gui.App.UPDATE_LABEL]()
+        app._update.start.assert_called_once_with("1.0.2")
+
+    def test_unverified_list_falls_back_to_release_page(self):
+        app = make_app()
+        app._update.signed_result.return_value = object()
+        app._update.usable_for.return_value = False
+        with mock.patch.object(gui, "in_app_update_available", return_value=True):
+            app._on_update_result({"kind": "new_version", "latest": "1.0.2", "manual_url": RELEASES})
+        self.assertIn("공식 릴리스 페이지 열기", labels(app))
+        self.assertNotIn(gui.App.UPDATE_LABEL, labels(app))
+        app._update.start.assert_not_called()
+
+    def test_unknown_signed_list_is_probed_before_dialog(self):
+        app = make_app()
+        app._update.signed_result.return_value = None
+        with mock.patch.object(gui, "in_app_update_available", return_value=True):
+            app._on_update_result({"kind": "new_version", "latest": "1.0.2", "manual_url": RELEASES})
+        app._update.probe.assert_called_once()
+        app.dialog.assert_not_called()
+
+    def test_refused_start_tells_the_reason(self):
+        app = make_app()
+        app._update.start.return_value = "분석하는 중이라 업데이트를 시작하지 않았어요. 분석이 끝난 뒤에 다시 눌러 주세요."
+        app._begin_update("1.0.2")
+        self.assertIn("분석하는 중", app.dialog.call_args.args[2])
+        self.assertEqual(app.dialog.call_args.args[0], "업데이트를 시작하지 않았어요")
 
     def test_manual_guidance_names_the_file_for_installed_and_portable_builds(self):
-        for installed, expected in ((True, "SsakSsakChordAnalyzer-Setup.exe"),
-                                    (False, "SsakSsakChordAnalyzer.exe")):
+        for kind, expected in (("installed", "SsakSsakChordAnalyzer-Setup.exe"),
+                               ("portable", "SsakSsakChordAnalyzer-Portable.zip")):
             app = make_app()
-            app._update_config = gui.update_config(installed)
-            app._on_update_result({"kind": "manual_update", "message": "m", "manual_url": RELEASES})
+            with mock.patch.object(gui.update_product, "install_kind", return_value=kind):
+                app._on_update_result({"kind": "manual_update", "message": "m", "manual_url": RELEASES})
             body = app.dialog.call_args.args[2]
             self.assertIn(expected, body)
-            if installed:
+            if kind == "installed":
                 self.assertIn("설치판을 쓰고 계십니다", body)
                 self.assertNotIn("무설치판", body)
             else:
@@ -211,10 +225,72 @@ class UpdateTest(unittest.TestCase):
     def test_failure_offers_page_and_retry(self):
         app = make_app()
         app._update_installing = True
-        app._on_update_result({"kind": "install_error", **ssak_installer.manual_update_info(
-            "ssakssak-chord-analyzer", "hash_mismatch")})
+        app._last_update_info = {"manual_url": RELEASES}
+        app._on_update_flow_state("failed", {"code": "hash_mismatch", "message": "받은 파일이 달라요."})
         self.assertFalse(app._update_installing)
         self.assertEqual(labels(app), ["공식 릴리스 페이지 열기", "다시 시도", "닫기"])
+
+    def test_changed_list_rechecks_instead_of_failing(self):
+        app = make_app()
+        with mock.patch.object(app, "check_updates") as recheck:
+            app._on_update_flow_state("failed", {"code": "changed", "message": "x"})
+        app._update.forget_signed.assert_called_once()
+        recheck.assert_called_once()
+        app.dialog.assert_not_called()
+
+    def test_ready_dialog_refusal_reshows_ready_dialog(self):
+        app = make_app()
+        app._update.confirm_install.return_value = "분석하는 중이라 업데이트를 시작하지 않았어요."
+        app._update.last_info = {}
+        app._install_update()
+        titles = [c.args[0] for c in app.dialog.call_args_list]
+        self.assertEqual(titles, ["업데이트를 시작하지 않았어요", "업데이트 준비 완료"])
+
+    def test_busy_reason_covers_analysis_saving_and_recent_save(self):
+        app = make_app()
+        self.assertEqual(gui.App._update_busy_reason(app), "")
+        app.running = True
+        self.assertIn("분석하는 중이라 업데이트를 시작하지 않았어요", gui.App._update_busy_reason(app))
+        app.running, app.exporting = False, True
+        self.assertIn("파일을 저장하는 중이라 업데이트를 시작하지 않았어요", gui.App._update_busy_reason(app))
+        app.exporting = False
+        app._recent_save_worker = mock.Mock(is_alive=mock.Mock(return_value=True))
+        self.assertIn("분석 결과를 저장하는 중이라", gui.App._update_busy_reason(app))
+        app._recent_save_worker = mock.Mock(is_alive=mock.Mock(return_value=False))
+        self.assertEqual(gui.App._update_busy_reason(app), "")
+
+    def test_real_controller_refuses_to_start_and_install_while_busy(self):
+        import update_controller
+        for field, text in (("running", "분석하는 중"), ("exporting", "파일을 저장하는 중")):
+            app = make_app()
+            setattr(app, field, True)
+            controller = update_controller.UpdateController(
+                "1.0.1", ROOT / "no-such-cache", lambda fn: fn(), busy_reason=lambda: gui.App._update_busy_reason(app),
+                run_async=lambda fn: None)
+            self.assertIn(text, controller.start("1.0.2"))
+            self.assertIn(text, controller.confirm_install())
+            self.assertIn(text, controller.resume())
+
+    def test_outcome_done_and_unfinished_are_announced(self):
+        app = make_app()
+        app._update.announce_outcome.return_value = "done"
+        gui.App._announce_update_outcome(app)
+        self.assertIn("업데이트했어요", app.status_var.value)
+        app = make_app()
+        app._update.announce_outcome.return_value = "unfinished"
+        app._update.unfinished = "1.0.2"
+        app.root.after.side_effect = lambda ms, fn: fn()
+        gui.App._announce_update_outcome(app)
+        self.assertEqual(labels(app), ["나중에", "공식 릴리스 페이지 열기", "다시 설치하기"])
+        dict(app.dialog.call_args.args[3])["다시 설치하기"]()
+        app._update.resume.assert_called_once()
+
+    def test_resume_refusal_tells_the_reason(self):
+        app = make_app()
+        app._update.resume.return_value = "분석하는 중이라 업데이트를 시작하지 않았어요."
+        gui.App._resume_update(app)
+        self.assertIn("분석하는 중", app.dialog.call_args.args[2])
+        self.assertFalse(app._update_installing)
 
     def test_untrusted_manual_url_hides_button(self):
         app = make_app()
@@ -238,12 +314,12 @@ class UpdateTest(unittest.TestCase):
 
     def test_notice_waits_for_analysis(self):
         app = make_app(running=True)
-        app._on_update_result({"kind": "install_ready"})
+        app._on_update_result({"kind": "new_version", "latest": "1.0.2", "manual_url": RELEASES})
         app.dialog.assert_not_called()
         app.result["segments"] = [("C", 0, 1)]
         app.finish()
         app.dialog.assert_called_once()
-        app._update_client.install.assert_not_called()
+        app._update.start.assert_not_called()
 
 
 class StateTest(unittest.TestCase):
@@ -634,7 +710,8 @@ class PackagingTest(unittest.TestCase):
         names = {re.match(r"[\w-]+", x)[0] for x in self.requirements()}
         imports = set(re.findall(r"^\s*(?:import|from) (\w+)", read("analyze.py") + read("gui.py") + read("ui_kit.py"), re.M))
         imports = {{"PIL": "pillow"}.get(name, name) for name in imports}
-        local = {"analyze", "report_link", "ssak_update", "ssak_installer", "ui_kit", "version"}
+        local = {"analyze", "report_link", "ssak_update", "publisher_update", "update_controller",
+                 "update_product", "ui_kit", "version"}
         self.assertLessEqual(imports - set(sys.stdlib_module_names) - local, names)
         notices = read("THIRD_PARTY_LICENSES.md")
         for name in names:
@@ -662,7 +739,7 @@ class PackagingTest(unittest.TestCase):
         checksums = workflow.split("Write SHA256SUMS", 1)[1].split("- name:", 1)[0]
         self.assertIn("THIRD_PARTY_LICENSES_FULL.txt", checksums)
         publish = workflow.split("gh release create", 1)[1].split("- name:", 1)[0]
-        for asset in ("SsakSsakChordAnalyzer.exe", "SHA256SUMS.txt", "LICENSE",
+        for asset in ("SsakSsakChordAnalyzer-Portable.zip", "SsakSsakChordAnalyzer-Setup.exe", "SHA256SUMS.txt", "LICENSE",
                       "THIRD_PARTY_LICENSES.md", "THIRD_PARTY_LICENSES_FULL.txt", "README.md"):
             self.assertIn(asset, publish)
         self.assertLess(workflow.index("scripts/collect_licenses.py"), workflow.index("pyinstaller --noconfirm"))
@@ -676,7 +753,7 @@ class PackagingTest(unittest.TestCase):
         common = ROOT.parent / "공용"
         if not common.is_dir():
             self.skipTest("공용 폴더가 없는 환경 (CI)")
-        for source, copy in (("ssak_update.py",) * 2, ("ssak_installer.py",) * 2, ("FREEWARE_LICENSE.txt", "LICENSE")):
+        for source, copy in (("ssak_update.py",) * 2, ("FREEWARE_LICENSE.txt", "LICENSE")):
             self.assertEqual((common / source).read_bytes(), (ROOT / copy).read_bytes(), copy)
 
     def test_no_personal_account_in_sources(self):

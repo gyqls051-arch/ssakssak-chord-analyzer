@@ -11,7 +11,7 @@ mp3/wav(및 flac/ogg) 파일을 분석해서 **코드 진행**과 **조성(키)*
 
 **설치판 `SsakSsakChordAnalyzer-Setup.exe`**를 실행해 설치한 뒤 시작 메뉴나 바탕 화면의 `싹싹곡분석`을 여세요.
 관리자 권한 없이 사용자 폴더(`%LOCALAPPDATA%\Programs\SsakSsakChordAnalyzer`)에 설치되고, 제거할 때 설정은 기본으로 남겨 둡니다.
-설치 없이 쓰려면 **무설치판 `SsakSsakChordAnalyzer.exe`**를 더블클릭하면 됩니다. 파이썬 설치가 필요 없습니다.
+설치 없이 쓰려면 **무설치판 `SsakSsakChordAnalyzer-Portable.zip`**의 압축을 풀고 `SsakSsakChordAnalyzer.exe`를 더블클릭하면 됩니다. 파이썬 설치가 필요 없습니다.
 두 판 모두 같은 설정 폴더(`%LOCALAPPDATA%\SsakSsakChordAnalyzer`)를 쓰므로 무설치판에서 쓰던 설정과 최근 분석이 설치판에도 그대로 이어집니다.
 
 1. **[음원 열기]** — mp3/wav/flac/ogg 파일 선택 (창 안으로 끌어다 놓기도 가능)
@@ -40,9 +40,9 @@ mp3/wav(및 flac/ogg) 파일을 분석해서 **코드 진행**과 **조성(키)*
 시작 시 한 번 접속하며, 이 경우 새 버전 알림이나 내려받기는 실행하지 않습니다.
 같은 화면의 **[업데이트 확인]** 버튼으로 언제든 수동 확인할 수 있고, 새 버전 안내에서 **7일 동안 안 보기** 또는
 **이 버전 건너뛰기**를 선택할 수 있습니다. 인터넷이 없어도 분석 기능은 그대로 동작합니다.
-디지털 서명이 없는 실행 파일은 자동 설치하지 않고, 이유와 함께
+설치판은 새 버전 안내에서 **지금 업데이트**로 앱 안에서 바꿀 수 있습니다(게시자가 서명한 업데이트 정보가 있을 때만 보입니다). 분석하거나 저장하는 중에는 시작하지 않고 이유를 알려 줍니다. 서명 정보가 없거나 무설치판이면
 [공식 릴리스 페이지](https://github.com/gyqls051-arch/ssakssak-chord-analyzer/releases/latest)를 여는 버튼을 보여 줍니다.
-수동으로 받을 때는 **설치판**이면 `SsakSsakChordAnalyzer-Setup.exe`(설치 폴더와 제거 목록까지 갱신), **무설치판**이면 `SsakSsakChordAnalyzer.exe`를 받아 주세요.
+수동으로 받을 때는 **설치판**이면 `SsakSsakChordAnalyzer-Setup.exe`(설치 폴더와 제거 목록까지 갱신), **무설치판**이면 `SsakSsakChordAnalyzer-Portable.zip`을 받아 주세요.
 받은 파일은 같은 페이지의 `SHA256SUMS.txt`로 확인할 수 있습니다.
 
 ### 문제 보내기
@@ -108,6 +108,7 @@ python analyze.py --input song.mp3 --output chords.txt --sevenths --visualize
 ```bash
 python test_analyze.py                  # 분석 엔진 (librosa 필요)
 python -m unittest discover -s tests    # 화면 · 업데이트 · 배포 설정 (librosa 불필요)
+python -m pytest tests/test_publisher_update.py tests/test_publisher_sign.py -q    # 서명 확인 · 서명 도구 (pytest 필요)
 ```
 
 `test_analyze.py` 테스트: 템플릿 생성, 코드 이름 파싱(샤프 루트 회귀 포함), 로마 숫자 변환,
@@ -116,7 +117,8 @@ python -m unittest discover -s tests    # 화면 · 업데이트 · 배포 설�
 ### exe 재빌드
 
 `build_exe.bat`을 더블클릭하면 가상환경 생성 → 의존성 설치 → 테스트 → 빌드까지
-자동으로 진행됩니다 (수 분 소요). 결과물은 `dist/SsakSsakChordAnalyzer.exe`
+자동으로 진행됩니다 (수 분 소요). 결과물은 폴더 `dist/SsakSsakChordAnalyzer/`(그 안의 `SsakSsakChordAnalyzer.exe`)이고,
+설치 파일은 `ISCC.exe installer.iss`로 만듭니다
 (GitHub Releases에는 ASCII 파일명으로 배포).
 
 ### 공용 설치 조각 사본 확인
@@ -142,7 +144,7 @@ $ErrorActionPreference='Stop'; $m='ssakssak-mouse-macro'; $c='ssakssak-chord-ana
 | `ssak_update.py`, `ssak_installer.py` | 싹싹김치 공용 업데이트 모듈의 사본 (여기서 고치지 않음) |
 | `THIRD_PARTY_LICENSES.md` | 포함된 오픈소스 고지 |
 | `build_exe.bat` | 원클릭 빌드 스크립트 |
-| `dist/SsakSsakChordAnalyzer.exe` | 배포용 GUI 프로그램 |
+| `dist/SsakSsakChordAnalyzer/` | 배포용 GUI 프로그램(폴더형) |
 
 ### 주요 튜닝 상수 (analyze.py 상단)
 

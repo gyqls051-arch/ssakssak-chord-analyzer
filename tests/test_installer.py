@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 import types
@@ -103,7 +104,9 @@ class InstallerTest(unittest.TestCase):
         self.assertIn('Name: "{autodesktop}\\{#MyAppName}"', text)
         self.assertIn('AppUserModelID: "{#MyAppUserModelID}"', text)
         self.assertEqual(prod_defines()["MySettingsDirName"], "SsakSsakChordAnalyzer")
-        self.assertNotIn("UninstallDelete", text)
+        uninstall_delete = text.split("[UninstallDelete]", 1)[1].split("[", 1)[0]
+        entries = [line for line in uninstall_delete.splitlines() if line.startswith("Type:")]
+        self.assertEqual(entries, ['Type: files; Name: "{app}\\install-complete.txt"'])
         self.assertIn("MB_DEFBUTTON2", text)
         self.assertIn("MB_YESNO", text)
         self.assertIn("if not UninstallSilent then", text)
@@ -122,7 +125,7 @@ class InstallerTest(unittest.TestCase):
     def test_license_and_source_notice_files_are_installed(self):
         text = iss_text()
         files = text.split("[Files]", 1)[1]
-        for entry in ('Source: "dist\\{#MyAppExeName}"', 'Source: "LICENSE"', 'Source: "THIRD_PARTY_LICENSES.md"',
+        for entry in ('Source: "dist\\{#MyDistDir}\\*"', 'Source: "LICENSE"', 'Source: "THIRD_PARTY_LICENSES.md"',
                       'Source: "README.md"', 'Source: "dist\\THIRD_PARTY_LICENSES_FULL.txt"',
                       'Source: "licenses\\*"', 'Source: "fonts\\LICENSE"',
                       'Source: "assets\\brand\\LUCIDE-LICENSE.txt"'):
@@ -189,8 +192,6 @@ class InstallerTest(unittest.TestCase):
         gui = import_gui()
         expanded = prod_defines()["MyAppId"].replace("{{", "{", 1)
         self.assertEqual(gui.INSTALLER_APP_ID, expanded)
-        self.assertEqual(gui.UNINSTALL_REGISTRY_KEY,
-                         "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" + expanded + "_is1")
 
     def test_update_product_name_matches_exe_and_signing(self):
         info = read("version_info.txt")
@@ -200,7 +201,9 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(fields["ProductName"], product)
         self.assertEqual(fields["ProductName"], "싹싹곡분석")
         self.assertEqual(fields["InternalName"], "싹싹곡분석")
-        self.assertIn('"SsakSsakChordAnalyzer.exe", "portable", ui_kit.APP_NAME', read("gui.py"))
+        import update_product
+        self.assertEqual((update_product.EXE_NAME, update_product.ASSET_NAME),
+                         ("SsakSsakChordAnalyzer.exe", "SsakSsakChordAnalyzer-Setup.exe"))
         self.assertIn('APP_USER_MODEL_ID = "SsakKimchi.ChordAnalyzer"', read("ui_kit.py"))
 
     def test_signing_happens_before_installer_and_verifies_bundled_app_and_uninstaller(self):
@@ -210,7 +213,7 @@ class InstallerTest(unittest.TestCase):
         self.assertLess(workflow.index("Sign and verify app executable"), workflow.index("Build installer"))
         self.assertLess(workflow.index("Build installer"), workflow.index("Verify signed installer and bundled app"))
         sign_app = workflow.split("Sign and verify app executable", 1)[1].split("- name:", 1)[0]
-        self.assertIn('./tools/sign_release.ps1 -Artifact "dist/SsakSsakChordAnalyzer.exe"', sign_app)
+        self.assertIn('./tools/sign_release.ps1 -Artifact "dist/SsakSsakChordAnalyzer/SsakSsakChordAnalyzer.exe"', sign_app)
         self.assertIn("app_sha256", sign_app)
         build = workflow.split("Build installer", 1)[1].split("- name:", 1)[0]
         self.assertIn("/DSigned=1", build)
@@ -219,7 +222,7 @@ class InstallerTest(unittest.TestCase):
         verify = workflow.split("Verify signed installer and bundled app", 1)[1].split("- name:", 1)[0]
         self.assertIn('-Artifact "dist/SsakSsakChordAnalyzer-Setup.exe"', verify)
         self.assertIn("-VerifyOnly", verify)
-        self.assertIn("dist/SsakSsakChordAnalyzer.exe", verify)
+        self.assertIn("dist/SsakSsakChordAnalyzer/SsakSsakChordAnalyzer.exe", verify)
         self.assertIn("APP_SHA256", verify)
         self.assertIn("#ifdef Signed", common)
         self.assertIn("SignTool=ssak", common)
@@ -239,21 +242,21 @@ class InstallerTest(unittest.TestCase):
         self.assertLess(workflow.index("Build installer"), workflow.index("Verify signed installer and bundled app"))
         self.assertLess(workflow.index("Verify signed installer and bundled app"), workflow.index("Write SHA256SUMS"))
         checksums = workflow.split("Write SHA256SUMS", 1)[1].split("- name:", 1)[0]
-        self.assertIn("dist/SsakSsakChordAnalyzer.exe", checksums)
+        self.assertIn("dist/SsakSsakChordAnalyzer-Portable.zip", checksums)
         self.assertIn("dist/SsakSsakChordAnalyzer-Setup.exe", checksums)
         self.assertIn("THIRD_PARTY_LICENSES_FULL.txt", checksums)
         publish = workflow.split("gh release create", 1)[1]
-        self.assertIn('"dist/SsakSsakChordAnalyzer.exe"', publish)
+        self.assertIn('"dist/SsakSsakChordAnalyzer-Portable.zip"', publish)
+        self.assertNotIn('"dist/SsakSsakChordAnalyzer.exe"', publish)
         self.assertIn('"dist/SsakSsakChordAnalyzer-Setup.exe"', publish)
         self.assertIn("dist/SsakSsakChordAnalyzer-Setup.exe", workflow.split("Upload build for inspection", 1)[1].split("Publish release", 1)[0])
-        self.assertIn('"ssakssak-chord-analyzer", "SsakSsakChordAnalyzer.exe", "portable"', read("gui.py"))
 
     def test_release_workflow_limits_permissions_and_pins_tools(self):
         workflow = read(".github/workflows/release.yml")
         self.assertEqual(workflow.count("\npermissions:\n  contents: read\n"), 1)
         build = workflow.split("  build:\n", 1)[1].split("  publish:\n", 1)[0]
         publish = workflow.split("  publish:\n", 1)[1]
-        self.assertIn("permissions:\n      contents: read", build)
+        self.assertIn("permissions:\n      contents: read\n      id-token: write\n      attestations: write", build)
         self.assertIn("permissions:\n      contents: write", publish)
         self.assertNotIn("contents: write", build)
         self.assertIn("needs: build", publish)
@@ -279,51 +282,73 @@ class InstallerTest(unittest.TestCase):
         for other in sibling_copies(SIGN_ADAPTER):
             self.assertEqual(other.read_bytes(), (ROOT / SIGN_ADAPTER).read_bytes(), str(other))
 
-    def test_update_config_uses_setup_for_installed_and_exe_for_portable(self):
-        gui = import_gui()
-        portable = gui.update_config(installed=False)
-        self.assertEqual((portable.mode, portable.asset, portable.target_name),
-                         ("portable", "SsakSsakChordAnalyzer.exe", ""))
-        installed = gui.update_config(installed=True)
-        self.assertEqual((installed.mode, installed.asset, installed.target_name),
-                         ("inno", "SsakSsakChordAnalyzer-Setup.exe", "SsakSsakChordAnalyzer.exe"))
-        self.assertEqual(installed.product, "싹싹곡분석")
-        release = {"tag_name": "v1.0.4", "draft": False, "prerelease": False, "assets": [
-            {"name": "SsakSsakChordAnalyzer-Setup.exe", "size": 100,
-             "browser_download_url": "https://github.com/gyqls051-arch/ssakssak-chord-analyzer/releases/download/v1.0.4/SsakSsakChordAnalyzer-Setup.exe",
-             "digest": "sha256:" + "a" * 64},
-            {"name": "SsakSsakChordAnalyzer.exe", "size": 100,
-             "browser_download_url": "https://github.com/gyqls051-arch/ssakssak-chord-analyzer/releases/download/v1.0.4/SsakSsakChordAnalyzer.exe",
-             "digest": "sha256:" + "a" * 64},
-        ]}
-        import ssak_installer
-        self.assertEqual(ssak_installer.select_asset(installed, "1.0.4", release)["name"],
-                         "SsakSsakChordAnalyzer-Setup.exe")
-        self.assertEqual(ssak_installer.select_asset(portable, "1.0.4", release)["name"],
-                         "SsakSsakChordAnalyzer.exe")
-
-    def test_installed_build_detection_requires_matching_app_uninstall_registration(self):
-        gui = import_gui()
-        self.assertEqual(gui._uninstall_dir_from_value('"C:\\Apps\\Chord\\unins001.exe"'), "C:\\Apps\\Chord")
+    def test_install_kind_needs_the_uninstaller_pair_next_to_the_exe(self):
+        import update_product
         with tempfile.TemporaryDirectory() as td:
             folder = Path(td)
-            exe = folder / "SsakSsakChordAnalyzer.exe"
+            exe = folder / update_product.EXE_NAME
             exe.write_bytes(b"MZ")
-            (folder / "unins000.exe").write_bytes(b"MZ")
-            other = folder / "other"
-            other.mkdir()
-            with mock.patch.object(gui.sys, "frozen", True, create=True):
-                with mock.patch.object(gui, "_installed_dirs_from_registry", return_value=[]):
-                    self.assertFalse(gui.is_installed_build(exe))
-                with mock.patch.object(gui, "_installed_dirs_from_registry", return_value=[str(other)]):
-                    self.assertFalse(gui.is_installed_build(exe))
-                with mock.patch.object(gui, "_installed_dirs_from_registry", return_value=[str(folder)]):
-                    self.assertTrue(gui.is_installed_build(exe))
-                with mock.patch.object(gui, "_installed_dirs_from_registry", return_value=[str(folder) + "\\"]):
-                    self.assertTrue(gui.is_installed_build(exe))
-            with mock.patch.object(gui.sys, "frozen", False, create=True):
-                with mock.patch.object(gui, "_installed_dirs_from_registry", return_value=[str(folder)]):
-                    self.assertFalse(gui.is_installed_build(exe))
+            with mock.patch.object(sys, "frozen", True, create=True), \
+                    mock.patch.object(sys, "executable", str(exe)):
+                self.assertEqual(update_product.install_kind(), "portable")
+                (folder / "unins000.exe").write_bytes(b"MZ")
+                self.assertEqual(update_product.install_kind(), "portable")  # .dat 이 없으면 설치판이 아니다
+                (folder / "unins000.dat").write_bytes(b"x")
+                self.assertEqual(update_product.install_kind(), "installed")
+            with mock.patch.object(sys, "frozen", False, create=True):
+                self.assertEqual(update_product.install_kind(), "dev")
+
+    def test_installer_relaunches_after_the_marker_not_from_run_section(self):
+        text = full_text()
+        run = text.split("[Run]", 1)[1].split("[Code]", 1)[0]
+        self.assertNotIn("RELAUNCH", run)
+        self.assertNotIn("--minimized", run)  # [Run] 은 ssPostInstall 보다 먼저 돈다
+        step = common_text().split("procedure CurStepChanged", 1)[1]
+        self.assertLess(step.index("SaveStringToFile(ExpandConstant('{app}\\install-complete.txt')"),
+                        step.index("RelaunchApp();"))
+        self.assertIn("ssInstall", step)
+        self.assertIn("Keep.Count >= 50", step)
+        self.assertIn("SweepStale(ExpandConstant('{app}\\_internal')", step)
+        import update_product
+        self.assertEqual(update_product.INSTALL_MARKER, "install-complete.txt")
+        self.assertIn("#error dist\\{#MyDistDir}\\keep-list.txt", text)  # 목록이 없으면 설치 파일을 만들지 않는다
+
+    def test_installer_waits_for_the_single_instance_lock_the_app_really_uses(self):
+        mutex = shared_defines()["MyAppMutex"]
+        self.assertEqual(shared_defines()["MyDistDir"], "SsakSsakChordAnalyzer")
+        self.assertEqual(mutex, "Local\\" + import_gui().SingleInstance.DEFAULT_NAME)
+        code = common_text()
+        self.assertIn("CheckForMutexes('{#MyAppMutex}')", code)
+        self.assertIn("Waited < 60000", code)
+        self.assertIn("ExpandConstant('{param:RELAUNCH|}') <> ''", code)  # 직접 설치할 때는 기다리지 않는다
+
+    def test_app_is_built_as_a_folder_with_a_keep_list(self):
+        bat = read("build_exe.bat")
+        self.assertIn("--onedir", bat)
+        self.assertNotIn("--onefile", bat)
+        self.assertIn("make_keep_list.py dist\\SsakSsakChordAnalyzer", bat)
+        workflow = read(".github/workflows/release.yml")
+        self.assertIn("--onedir", workflow)
+        self.assertIn("scripts/make_keep_list.py dist/SsakSsakChordAnalyzer", workflow)
+        self.assertLess(workflow.index("make_keep_list.py"), workflow.index("ISCC.exe"))
+        self.assertIn("actions/attest-build-provenance@", workflow)
+
+    def test_signature_check_module_is_not_loaded_when_the_app_starts(self):
+        """cryptography 는 업데이트를 확인할 때만 불러온다(앱을 켜는 시간에 넣지 않는다)."""
+        code = ("import sys,types; sys.modules['analyze']=types.ModuleType('analyze'); "
+                "import gui, update_controller, publisher_update; "
+                "assert 'cryptography' not in sys.modules, 'cryptography was imported at startup'")
+        done = subprocess.run([sys.executable, "-B", "-c", code], cwd=ROOT, capture_output=True, text=True, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stderr[-400:])
+
+    def test_shared_update_files_are_identical_in_the_sibling_apps_when_present(self):
+        checked = 0
+        for name in ("publisher_update.py", "update_controller.py"):
+            for other in sibling_copies(name):
+                self.assertEqual(other.read_bytes(), (ROOT / name).read_bytes(), str(other))
+                checked += 1
+        if not checked:
+            self.skipTest("다른 앱 저장소가 없는 환경 (CI)")
 
     def test_release_notes_tell_installed_and_portable_users_which_file_to_get(self):
         notes = read("RELEASE_NOTES.md")

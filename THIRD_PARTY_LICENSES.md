@@ -32,6 +32,7 @@
 | pillow | 13.0.0 | MIT-CMU (HPND) | 화면의 그림과 배너 · <https://github.com/python-pillow/Pillow> |
 | audioread | 3.1.0 | MIT | 오디오 읽기 대체 경로 · <https://github.com/beetbox/audioread> |
 | midiutil | 1.2.1 | MIT | MIDI 저장 · <https://github.com/MarkCWirt/MIDIUtil> |
+| cryptography | 51.0.1 | Apache-2.0 OR BSD-3-Clause (전문: `licenses/CRYPTOGRAPHY-APACHE-2.0.txt`, `licenses/CRYPTOGRAPHY-BSD-3.txt`) | 앱 안 업데이트의 서명 확인. 업데이트를 확인할 때만 불러옵니다 · <https://github.com/pyca/cryptography> |
 
 ## 3. 위 라이브러리와 함께 포함되는 구성요소
 
@@ -63,8 +64,8 @@
 | charset-normalizer | MIT | <https://github.com/jawah/charset_normalizer> |
 | idna | BSD-3-Clause | <https://github.com/kjd/idna> |
 | typing-extensions | PSF-2.0 | <https://github.com/python/typing_extensions> |
-| cffi | MIT 계열 (2.1.1: MIT-0) | <https://github.com/python-cffi/cffi> |
-| pycparser | BSD-3-Clause | <https://github.com/eliben/pycparser> |
+| cffi | MIT 계열 (2.1.1: MIT-0) (전문: `licenses/CFFI-LICENSE.txt`) | <https://github.com/python-cffi/cffi> |
+| pycparser | BSD-3-Clause (전문: `licenses/PYCPARSER-BSD-3.txt`) | <https://github.com/eliben/pycparser> |
 | contourpy | BSD-3-Clause | <https://github.com/contourpy/contourpy> |
 | kiwisolver | BSD-3-Clause | <https://github.com/nucleic/kiwi> |
 | cycler | BSD-3-Clause | <https://github.com/matplotlib/cycler> |
@@ -96,6 +97,8 @@ libsndfile 1.2.2, mpg123 1.32.9, LAME 3.100(세 가지는 `libsndfile_x64.dll` �
 2. libsndfile, mpg123, LAME 을 바꾸려면 묶음의 안내(`BUILD.md`)대로 `sndfile.dll`을 새로 만들어 `.build_venv\Lib\site-packages\_soundfile_data\libsndfile_x64.dll`을 바꿉니다.
 3. libsoxr 을 바꾸려면 `soxr` 소스를 고친 뒤 `.build_venv\Scripts\python.exe -m pip install --force-reinstall --no-deps <고친 폴더>`로 설치합니다.
 4. `build_exe.bat`을 다시 실행합니다.
+
+Windows 배포본은 폴더형입니다. 설치 폴더(또는 무설치 ZIP 을 푼 폴더)의 `_internal\` 안 파일을 호환되는 버전으로 직접 바꿔 넣어도 됩니다(앱 안 업데이트는 `keep-list.txt` 로 옛 파일을 정리하므로, 직접 바꾼 파일은 다음 업데이트 때 새 버전 파일로 되돌아갑니다).
 
 이 목적의 교체와 디버깅을 위한 역공학은 제한하지 않습니다.
 
