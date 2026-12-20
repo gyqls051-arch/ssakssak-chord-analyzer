@@ -63,7 +63,17 @@ jobs:
             --collect-all librosa --collect-all soundfile --collect-all audioread `
             --hidden-import matplotlib.backends.backend_agg gui.py
 
-      - name: Sign and verify update executable
+      - name: Install pinned Inno Setup
+        shell: pwsh
+        run: choco install innosetup --version=6.7.1 --allow-downgrade -y --no-progress
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+
+      - name: Sign and verify update executable and installer
         env:
           SSAK_SIGN_PFX: ${{ secrets.SSAK_SIGN_PFX }}
           SSAK_SIGN_PASSWORD: ${{ secrets.SSAK_SIGN_PASSWORD }}
@@ -73,14 +83,14 @@ jobs:
             Write-Output "::warning::Code-signing is not configured; building an unsigned manual-update release."
           } else {
             $info = (Select-String -Path version.py -Pattern 'APP_VERSION = "([^"]+)"').Matches.Groups[1].Value
-            ./tools/sign_release.ps1 -Artifact "dist/SsakSsakChordAnalyzer.exe" -Product "SsakSsak Chord Analyzer" -Version $info
+            ./tools/sign_release.ps1 -Artifact "dist/SsakSsakChordAnalyzer.exe", "dist/SsakSsakChordAnalyzer-Setup.exe" -Product "싹싹곡분석" -Version $info
           }
 
       # 서명이 파일 내용을 바꾸므로 해시는 반드시 서명 뒤에 만든다
       - name: Write SHA256SUMS
         shell: pwsh
         run: |
-          $files = "dist/SsakSsakChordAnalyzer.exe", "LICENSE", "THIRD_PARTY_LICENSES.md", "dist/THIRD_PARTY_LICENSES_FULL.txt", "README.md"
+          $files = "dist/SsakSsakChordAnalyzer.exe", "dist/SsakSsakChordAnalyzer-Setup.exe", "LICENSE", "THIRD_PARTY_LICENSES.md", "dist/THIRD_PARTY_LICENSES_FULL.txt", "README.md"
           $lines = foreach ($f in $files) {
             "{0}  {1}" -f (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLowerInvariant(), (Split-Path $f -Leaf)
           }
@@ -93,6 +103,7 @@ jobs:
           name: chord-build
           path: |
             dist/SsakSsakChordAnalyzer.exe
+            dist/SsakSsakChordAnalyzer-Setup.exe
             dist/THIRD_PARTY_LICENSES_FULL.txt
           retention-days: 3
 
@@ -110,6 +121,7 @@ jobs:
             --notes-file RELEASE_NOTES.md `
             --draft `
             "dist/SsakSsakChordAnalyzer.exe" `
+            "dist/SsakSsakChordAnalyzer-Setup.exe" `
             "dist/SHA256SUMS.txt" `
             "LICENSE" `
             "THIRD_PARTY_LICENSES.md" `

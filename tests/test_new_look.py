@@ -210,10 +210,11 @@ class PackageTest(unittest.TestCase):
         self.assertEqual(ui_kit.APP_NAME, "싹싹곡분석")
         info = (ROOT / "version_info.txt").read_text(encoding="utf-8")
         self.assertIn(f"'FileDescription','{ui_kit.APP_NAME}'", info)
-        # 이미 나간 판의 업데이트 검사가 이 글자를 그대로 비교한다
-        self.assertIn("'ProductName','SsakSsak Chord Analyzer'", info)
+        # exe 속성의 제품명은 한글 표시 이름과 같고, 업데이트 검사·서명 검증도 같은 값을 쓴다.
+        self.assertIn(f"'ProductName','{ui_kit.APP_NAME}'", info)
+        self.assertIn(f"'InternalName','{ui_kit.APP_NAME}'", info)
         source = (ROOT / "gui.py").read_text(encoding="utf-8")
-        self.assertIn('"SsakSsakChordAnalyzer.exe", "portable", "SsakSsak Chord Analyzer"', source)
+        self.assertIn('"SsakSsakChordAnalyzer.exe", "portable", ui_kit.APP_NAME', source)
         for default in ("messagebox", "Malgun", "TkDefaultFont"):
             self.assertNotIn(default, source)
 
