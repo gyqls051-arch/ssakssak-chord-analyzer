@@ -46,6 +46,8 @@ SignedUninstaller=yes
 [Languages]
 Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
 
+; 시험용 설치 파일(TestHarness)은 바로 가기·자동 실행을 만들지 않는다.
+#ifndef TestHarness
 [Tasks]
 Name: "desktopicon"; Description: "바탕 화면에 바로 가기 만들기"; GroupDescription: "추가 아이콘:"
 
@@ -55,6 +57,7 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; AppUserMo
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{#MyAppName} 지금 실행"; Flags: nowait postinstall skipifsilent
+#endif
 
 [Code]
 // 설치 폴더의 그 실행 파일 하나가 실행 중일 때만 정상 종료(창 닫기)를 요청한다.
@@ -121,13 +124,20 @@ begin
   end;
 end;
 
+// Inno Setup 은 [Setup] AppId 의 상수({...})를 확장해 "<확장된 AppId>_is1" 이름으로 제거 정보를 등록한다.
+// 조회 키도 같은 규칙(ExpandConstant)으로 여기서 한 번만 만들어 등록 키와 어긋나지 않게 한다.
+function UninstallRegistryKey: String;
+begin
+  Result := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\' + ExpandConstant('{#MyAppId}_is1');
+end;
+
 // 이 앱 ID 로 설치된 폴더인지 레지스트리의 제거 정보로 확인한다.
 function InstalledByUs(const Dir: String): Boolean;
 var
   Key, Value: String;
 begin
   Result := False;
-  Key := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#MyAppId}_is1';
+  Key := UninstallRegistryKey;
   if RegQueryStringValue(HKEY_CURRENT_USER, Key, 'InstallLocation', Value) then
     Result := (Value <> '') and PathSame(NormalizedDir(Value), NormalizedDir(Dir));
   if (not Result) and RegQueryStringValue(HKEY_CURRENT_USER, Key, 'UninstallString', Value) then

@@ -230,12 +230,55 @@ def default_config_dir() -> pathlib.Path:
     return root / "SsakSsakChordAnalyzer"
 
 
+INSTALLER_APP_ID = "{E5C2A9F1-3B7D-4C8E-9A16-2D7F4B8C1E63}"
+UNINSTALL_REGISTRY_KEY = (
+    "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" + INSTALLER_APP_ID + "_is1"
+)
+
+
+def _normalize_dir(path) -> str:
+    return os.path.normcase(os.path.normpath(os.path.abspath(str(path))))
+
+
+def _uninstall_dir_from_value(value: str) -> str:
+    text = (value or "").strip()
+    if text.startswith('"'):
+        end = text.find('"', 1)
+        text = text[1:end] if end > 1 else ""
+    return os.path.dirname(text) if text else ""
+
+
+def _installed_dirs_from_registry() -> list:
+    """이 앱 AppId 의 제거 등록(HKCU)이 가리키는 설치 폴더. 읽지 못하면 빈 목록."""
+    if sys.platform != "win32":
+        return []
+    import winreg
+    dirs = []
+    views = (getattr(winreg, "KEY_WOW64_64KEY", 0), getattr(winreg, "KEY_WOW64_32KEY", 0))
+    for view in views:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, UNINSTALL_REGISTRY_KEY, 0,
+                                winreg.KEY_READ | view) as key:
+                for name in ("InstallLocation", "UninstallString"):
+                    try:
+                        value, _ = winreg.QueryValueEx(key, name)
+                    except OSError:
+                        continue
+                    if not isinstance(value, str) or not value.strip():
+                        continue
+                    dirs.append(value if name == "InstallLocation" else _uninstall_dir_from_value(value))
+        except OSError:
+            continue
+    return [d for d in dirs if d]
+
+
 def is_installed_build(executable=None) -> bool:
-    """설치판(Inno)은 실행 파일 옆에 제거기(unins000.exe)가 있다. 무설치판은 없다."""
+    """이 앱 AppId 의 제거 등록이 가리키는 설치 폴더에 있는 실행 파일인지 확인한다."""
     if not getattr(sys, "frozen", False):
         return False
     exe = pathlib.Path(executable or sys.executable)
-    return (exe.parent / "unins000.exe").is_file()
+    exe_dir = _normalize_dir(exe.parent)
+    return any(_normalize_dir(d) == exe_dir for d in _installed_dirs_from_registry())
 
 
 def update_config(installed=None) -> UpdateConfig:

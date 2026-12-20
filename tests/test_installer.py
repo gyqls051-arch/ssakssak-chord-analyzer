@@ -171,6 +171,27 @@ class InstallerTest(unittest.TestCase):
         self.assertIn("WizardForm.DirEdit.Text", code)
         self.assertIn("Problem := CheckInstallDir(AppDir);", code)
 
+    def test_uninstall_lookup_key_matches_registered_key(self):
+        text = iss_text()
+        code = common_text()
+        self.assertIn("AppId={#MyAppId}", full_text())
+        self.assertIn("function UninstallRegistryKey: String;", code)
+        self.assertIn("ExpandConstant('{#MyAppId}_is1')", code)
+        self.assertIn("Key := UninstallRegistryKey;", code)
+        self.assertNotIn("Uninstall\\{#MyAppId}_is1'", code)
+        for defines in (prod_defines(), test_defines()):
+            expanded = defines["MyAppId"].replace("{{", "{", 1)
+            self.assertEqual((defines["MyAppId"] + "_is1").replace("{{", "{", 1), expanded + "_is1")
+            self.assertTrue(expanded.startswith("{") and not expanded.startswith("{{"))
+        self.assertNotEqual(prod_defines()["MyAppId"], test_defines()["MyAppId"])
+
+    def test_installer_app_id_matches_registry_lookup(self):
+        gui = import_gui()
+        expanded = prod_defines()["MyAppId"].replace("{{", "{", 1)
+        self.assertEqual(gui.INSTALLER_APP_ID, expanded)
+        self.assertEqual(gui.UNINSTALL_REGISTRY_KEY,
+                         "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" + expanded + "_is1")
+
     def test_update_product_name_matches_exe_and_signing(self):
         info = read("version_info.txt")
         fields = dict(re.findall(r"StringStruct\('([^']+)','([^']+)'\)", info))
@@ -242,6 +263,15 @@ class InstallerTest(unittest.TestCase):
             self.assertRegex(line, r"@[0-9a-f]{40}\b")
         self.assertNotIn("${{ github.ref_name }}", workflow)
         self.assertIn("$env:GITHUB_REF_NAME", workflow)
+        sign_step = workflow.split("- name: Sign and verify app executable", 1)[1].split("- name:", 1)[0]
+        self.assertIn("if: startsWith(github.ref, 'refs/tags/')", sign_step)
+        build_step = workflow.split("- name: Build installer", 1)[1].split("- name:", 1)[0]
+        self.assertIn("startsWith(github.ref, 'refs/tags/') && secrets.SSAK_SIGN_PFX || ''", build_step)
+        self.assertIn("startsWith(github.ref, 'refs/tags/') && secrets.SSAK_SIGN_PASSWORD || ''", build_step)
+        shared = workflow.split("Verify shared installer files match sibling repository", 1)[1].split("- uses:", 1)[0]
+        self.assertIn("if: startsWith(github.ref, 'refs/tags/')", shared)
+        self.assertIn("raw.githubusercontent.com/gyqls051-arch/ssakssak-mouse-macro/main/installer_common.iss", shared)
+        self.assertIn("raw.githubusercontent.com/gyqls051-arch/ssakssak-mouse-macro/main/tools/inno_sign.ps1", shared)
 
     def test_installer_common_fragment_is_included_and_matches_other_app(self):
         self.assertIn('#include "installer_common.iss"', iss_text())
@@ -276,18 +306,28 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(ssak_installer.select_asset(portable, "1.0.4", release)["name"],
                          "SsakSsakChordAnalyzer.exe")
 
-    def test_installed_build_detection_uses_uninstaller_next_to_exe(self):
+    def test_installed_build_detection_requires_matching_app_uninstall_registration(self):
         gui = import_gui()
+        self.assertEqual(gui._uninstall_dir_from_value('"C:\\Apps\\Chord\\unins001.exe"'), "C:\\Apps\\Chord")
         with tempfile.TemporaryDirectory() as td:
             folder = Path(td)
             exe = folder / "SsakSsakChordAnalyzer.exe"
             exe.write_bytes(b"MZ")
+            (folder / "unins000.exe").write_bytes(b"MZ")
+            other = folder / "other"
+            other.mkdir()
             with mock.patch.object(gui.sys, "frozen", True, create=True):
-                self.assertFalse(gui.is_installed_build(exe))
-                (folder / "unins000.exe").write_bytes(b"MZ")
-                self.assertTrue(gui.is_installed_build(exe))
+                with mock.patch.object(gui, "_installed_dirs_from_registry", return_value=[]):
+                    self.assertFalse(gui.is_installed_build(exe))
+                with mock.patch.object(gui, "_installed_dirs_from_registry", return_value=[str(other)]):
+                    self.assertFalse(gui.is_installed_build(exe))
+                with mock.patch.object(gui, "_installed_dirs_from_registry", return_value=[str(folder)]):
+                    self.assertTrue(gui.is_installed_build(exe))
+                with mock.patch.object(gui, "_installed_dirs_from_registry", return_value=[str(folder) + "\\"]):
+                    self.assertTrue(gui.is_installed_build(exe))
             with mock.patch.object(gui.sys, "frozen", False, create=True):
-                self.assertFalse(gui.is_installed_build(exe))
+                with mock.patch.object(gui, "_installed_dirs_from_registry", return_value=[str(folder)]):
+                    self.assertFalse(gui.is_installed_build(exe))
 
     def test_release_notes_tell_installed_and_portable_users_which_file_to_get(self):
         notes = read("RELEASE_NOTES.md")
