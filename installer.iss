@@ -30,7 +30,7 @@
 
 #define MyAppVersion "1.0.3"
 #define MyAppExeName "SsakSsakChordAnalyzer.exe"
-; 폴더형 빌드 결과(dist\SsakSsakChordAnalyzer\). 옛 파일 정리 목록(keep-list.txt)도 그 안에 있다(scripts\make_keep_list.py).
+; 폴더형 빌드 결과(dist\SsakSsakChordAnalyzer\). 빌드 점검용 파일 목록(keep-list.txt)도 그 안에 있다(scripts\make_keep_list.py).
 #define MyDistDir "SsakSsakChordAnalyzer"
 #define MyRepoURL "https://github.com/gyqls051-arch/ssakssak-chord-analyzer"
 ; 제거 확인 문구에 쓰는 기록 이름. 앱이 %LOCALAPPDATA% 에 저장하는 것.

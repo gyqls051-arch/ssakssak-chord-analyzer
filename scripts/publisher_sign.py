@@ -42,6 +42,7 @@ except ImportError:  # pragma: no cover - 평평한 폴더 구조의 앱
 
 LIFETIME_DAYS = 365  # 앱은 최대 366일까지 받아들인다(pu.MAX_LIFETIME)
 DPAPI_LABEL = "ssak-update-key"
+MIN_GH_VERSION = (2, 102, 0)
 
 
 def default_key_file() -> Path:
@@ -136,15 +137,39 @@ def tag_commit(version: str, repo: Path = ROOT) -> str | None:
     return done.stdout.strip() or None if done.returncode == 0 else None
 
 
+def _gh_version_tuple(text: str) -> tuple[int, int, int] | None:
+    match = re.search(r"\bgh\s+version\s+(\d+)\.(\d+)\.(\d+)\b", text or "", re.IGNORECASE)
+    return tuple(int(part) for part in match.groups()) if match else None
+
+
+def check_gh_version(runner=subprocess.run) -> str | None:
+    """gh attestation verify 의 출처 검증 결함을 피하려고 최소 버전(2.102.0)을 강제한다. 문제가 있으면 이유 글, 없으면 None."""
+    try:
+        done = runner(["gh", "--version"], capture_output=True, text=True, check=False, timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return ("gh 명령을 실행하지 못했습니다(" + type(exc).__name__
+                + "). GitHub CLI(gh) 2.102.0 이상을 설치하고 로그인한 뒤 다시 하세요.")
+    version = _gh_version_tuple((done.stdout or "") + "\n" + (done.stderr or ""))
+    if version is None:
+        return "gh 버전을 확인하지 못했습니다. GitHub CLI(gh) 2.102.0 이상이 필요합니다."
+    if version < MIN_GH_VERSION:
+        return (f"gh {version[0]}.{version[1]}.{version[2]} 는 너무 오래됐습니다. "
+                "GitHub CLI(gh) 2.102.0 이상이 필요합니다.")
+    return None
+
+
 def verify_attestation(setup: Path, version: str, commit: str, runner=subprocess.run) -> str | None:
     """GitHub 빌드 증명으로 설치 파일이 이 저장소의 v{버전} 태그 커밋에서 release.yml 이 만든 것인지 확인한다. 문제가 있으면 이유 글, 없으면 None."""
+    problem = check_gh_version(runner)
+    if problem:
+        return problem
     cmd = ["gh", "attestation", "verify", str(setup), "--repo", pu.REPOSITORY,
            "--signer-workflow", f"{pu.REPOSITORY}/.github/workflows/release.yml",
            "--source-ref", f"refs/tags/v{version}", "--source-digest", commit, "--deny-self-hosted-runners"]
     try:
         done = runner(cmd, capture_output=True, text=True, check=False, timeout=120)
     except (OSError, subprocess.SubprocessError) as exc:
-        return "gh 명령을 실행하지 못했습니다(" + type(exc).__name__ + "). GitHub CLI(gh)를 설치하고 로그인한 뒤 다시 하세요."
+        return "gh 명령을 실행하지 못했습니다(" + type(exc).__name__ + "). GitHub CLI(gh) 2.102.0 이상을 설치하고 로그인한 뒤 다시 하세요."
     if done.returncode != 0:
         return "GitHub 빌드 증명 확인에 실패했습니다: " + ((done.stderr or done.stdout or "").strip().splitlines() or ["이유 없음"])[-1]
     return None

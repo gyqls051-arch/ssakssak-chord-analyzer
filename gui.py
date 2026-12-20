@@ -58,6 +58,42 @@ MAX_RECENT_ANALYSES = 10
 _MAX_STATE_BYTES = 2 * 1024 * 1024
 _MAX_RECENT_BYTES = 32 * 1024 * 1024  # 저장할 때도 같은 상한을 지켜 저장한 것은 반드시 다시 읽힌다
 _MAX_PATH_CHARS = 32767               # Windows 긴 경로 상한
+
+
+def save_path_problem(path):
+    """내보내기 저장 경로가 설치 폴더·프로그램 설치 폴더·Windows 폴더 안이면 이유 글, 괜찮으면 None."""
+    try:
+        raw = os.fspath(path)
+    except TypeError:
+        return "저장 경로가 올바르지 않습니다."
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw or len(raw) > _MAX_PATH_CHARS:
+        return "저장 경로가 올바르지 않습니다."
+    try:
+        resolved = pathlib.Path(raw).expanduser().resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        return "저장 경로를 확인할 수 없습니다."
+    protected = []
+    if getattr(sys, "frozen", False):
+        try:
+            protected.append(pathlib.Path(sys.executable).resolve(strict=False).parent)
+        except (OSError, RuntimeError, ValueError):
+            return "앱 설치 위치를 확인할 수 없어 저장하지 않았습니다."
+    local = os.environ.get("LOCALAPPDATA") or os.environ.get("LOCAL")
+    if local:
+        protected.append(pathlib.Path(local) / "Programs")
+    elif os.name == "nt":
+        protected.append(pathlib.Path.home() / "AppData" / "Local" / "Programs")
+    win = os.environ.get("SystemRoot") or os.environ.get("WINDIR")
+    if win:
+        protected.append(pathlib.Path(win))
+    for root in protected:
+        try:
+            root_resolved = root.resolve(strict=False)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if resolved == root_resolved or root_resolved in resolved.parents:
+            return "앱 설치 폴더나 프로그램 설치 폴더, Windows 폴더에는 저장할 수 없습니다."
+    return None
 _MAX_INSTANCE_BYTES = 4096            # instance.json (포트·토큰)
 _MAX_IPC_BYTES = 1024 * 1024          # 전달 메시지 (긴 경로·여러 파일)
 _IPC_CONN_SECONDS = 2.0               # 연결 하나가 쓸 수 있는 전체 시간
@@ -2832,6 +2868,12 @@ class App:
             }
         path = self._ask_save_path(f"{label} 저장", ext, filetypes, snapshot["input"], initial_path)
         if not path:
+            return
+        problem = save_path_problem(path)
+        if problem:
+            self.status_var.set("저장 위치로 사용할 수 없습니다")
+            self.dialog("저장 위치 확인", "이 위치에는 저장할 수 없습니다",
+                        f"{problem}\n\n문서·바탕화면 같은 다른 폴더를 골라 주세요.", [("닫기", None)])
             return
         attempt_snapshot = {**snapshot, "path": path}
         self.exporting = True

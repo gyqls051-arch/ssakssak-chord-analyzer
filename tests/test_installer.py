@@ -107,20 +107,18 @@ class InstallerTest(unittest.TestCase):
         uninstall_delete = text.split("[UninstallDelete]", 1)[1].split("[", 1)[0]
         entries = [line for line in uninstall_delete.splitlines() if line.startswith("Type:")]
         self.assertEqual(entries, ['Type: files; Name: "{app}\\install-complete.txt"'])
-        self.assertIn("MB_DEFBUTTON2", text)
-        self.assertIn("MB_YESNO", text)
-        self.assertIn("if not UninstallSilent then", text)
-        self.assertIn("DeleteUserData := False;", text)
-        self.assertIn("DelTree(Dir, True, True, True)", text)
+        self.assertNotIn("DeleteUserData", text)
+        self.assertNotIn("DelTree", text)
+        self.assertNotIn("CurUninstallStepChanged", text)
+        self.assertNotIn("SweepStale", text)
 
-    def test_uninstall_confirmation_mentions_portable_and_reports_delete_failure(self):
+    def test_uninstall_does_not_delete_the_settings_folder(self):
         text = full_text()
-        self.assertIn("무설치판의 설정과 {#MyDataName}도 함께 삭제됩니다", text)
-        self.assertIn("아니요(기본)를 선택하면 설정과 {#MyDataName}을 남겨 두어", text)
-        self.assertIn("PathStartsWith(Dir, AddBackslash(Base), True)", text)
-        self.assertIn("if Dir = '' then", text)
-        self.assertIn("not DelTree(Dir, True, True, True)", text)
-        self.assertIn("설정 폴더를 모두 지우지 못했습니다", text)
+        self.assertNotIn("DeleteUserData", text)
+        self.assertNotIn("DelTree", text)
+        self.assertNotIn("InitializeUninstall", text)
+        self.assertIn('Type: files; Name: "{app}\\install-complete.txt"', text)
+        self.assertIn("설정 폴더에도 사용자가 저장한", text)
 
     def test_license_and_source_notice_files_are_installed(self):
         text = iss_text()
@@ -307,8 +305,9 @@ class InstallerTest(unittest.TestCase):
         self.assertLess(step.index("SaveStringToFile(ExpandConstant('{app}\\install-complete.txt')"),
                         step.index("RelaunchApp();"))
         self.assertIn("ssInstall", step)
-        self.assertIn("Keep.Count >= 50", step)
-        self.assertIn("SweepStale(ExpandConstant('{app}\\_internal')", step)
+        self.assertNotIn("SweepStale", text)
+        self.assertNotIn("DelTree", text)
+        self.assertNotIn("RemoveDir(", text)
         import update_product
         self.assertEqual(update_product.INSTALL_MARKER, "install-complete.txt")
         self.assertIn("#error dist\\{#MyDistDir}\\keep-list.txt", text)  # 목록이 없으면 설치 파일을 만들지 않는다

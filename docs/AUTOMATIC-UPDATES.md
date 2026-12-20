@@ -7,8 +7,8 @@
 - `publisher_update.py` — 세 앱이 같은 파일을 쓴다. 표준 라이브러리와 `cryptography` 만 쓰고, `cryptography` 는 **업데이트를 확인할 때만** 불러온다(앱을 켤 때는 불러오지 않는다).
 - `update_product.py` — **이 앱만의 값**(제품 `SsakSsakChordAnalyzer` · 저장소 · 설치 파일 이름 `SsakSsakChordAnalyzer-Setup.exe` · 서명 목록 주소 · 공개키 · 설치판 판별).
 - `update_controller.py` — 화면 도구(Qt · tkinter)와 무관한 진행 관리: 서명된 목록 확인(probe) · 지난 시도 결과 판정 · 다시 설치하기 · **분석하는 중이거나 파일(문서 · 그림 · MIDI)이나 분석 결과를 저장하는 중이면 받기도 설치도 시작하지 않는다.**
-- `scripts/publisher_sign.py` — 오너 PC 서명 도구. `scripts/make_keep_list.py` — 옛 파일 정리 목록(`keep-list.txt`) 만들기.
-- `installer.iss` + `installer_common.iss` — 앱 종료 기다리기(최대 60초) · 옛 파일 정리 · 완료 표시(`install-complete.txt`) · 그 **다음에** 앱 다시 켜기.
+- `scripts/publisher_sign.py` — 오너 PC 서명 도구. `gh` 2.102.0 이상을 확인하지 못하면 서명하지 않습니다. `scripts/make_keep_list.py` — 빌드 점검용 파일 목록(`keep-list.txt`) 만들기.
+- `installer.iss` + `installer_common.iss` — 앱 종료 기다리기(최대 60초) · 설치 폴더의 알 수 없는 파일 보존 · 완료 표시(`install-complete.txt`) · 그 **다음에** 앱 다시 켜기. 제거 시에도 설정 폴더는 지우지 않습니다.
 
 ## 켜지는 조건
 공개키(`update_product.py` 의 `PUBLIC_KEY`)가 채워져 있고, 설치판(옆에 `unins000.exe/.dat` 짝)이며, 서명된 `updates/stable.json` 이 안내한 버전을 가리킬 때만 **지금 업데이트** 단추가 보인다. 공개키가 비어 있거나 서명 목록이 없거나 만료되면 오류 없이 지금처럼 "공식 릴리스 페이지에서 직접 받기"만 보인다. 무설치판(ZIP)은 언제나 페이지 열기다.
@@ -33,7 +33,7 @@ python scripts/publisher_sign.py keygen --patch update_product.py
 1. 태그를 올리면 `release.yml` 이 설치 파일 · 무설치 ZIP · `SHA256SUMS.txt` 를 만들고 설치 파일의 **빌드 증명(attestation)** 을 남긴다(초안 → 공개).
 2. 오너가 릴리스 페이지에서 `SsakSsakChordAnalyzer-Setup.exe` 를 받아 둔다. `SHA256SUMS.txt` 에는 **해시와 파일 이름만** 있고 크기는 없다.
 3. `python scripts/publisher_sign.py inspect --setup .\SsakSsakChordAnalyzer-Setup.exe` 로 크기와 SHA256 을 읽고, SHA256 을 `SHA256SUMS.txt` 의 해당 줄과 눈으로 맞춰 본다.
-4. 확인한 값을 직접 넣어 서명한다(`gh attestation verify` 로 이 파일이 우리 저장소의 그 태그 커밋에서 `release.yml` 이 만든 것인지도 확인한다):
+4. 확인한 값을 직접 넣어 서명한다(`gh` 2.102.0 이상인지 먼저 확인하고, `gh attestation verify` 로 이 파일이 우리 저장소의 그 태그 커밋에서 `release.yml` 이 만든 것인지도 확인한다):
 ```powershell
 python scripts/publisher_sign.py sign --version <버전> --size <바이트> --sha256 <소문자64자리> --source <태그의커밋40자리> --setup .\SsakSsakChordAnalyzer-Setup.exe
 ```
