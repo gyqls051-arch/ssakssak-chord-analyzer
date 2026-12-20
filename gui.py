@@ -159,6 +159,20 @@ def open_folder(path: str) -> bool:
 
 # --- 단일 인스턴스 ---
 
+LISTEN_TRIAL_EXE_NAME = "싹싹곡분석 들어보기.exe"
+LISTEN_TRIAL_CONFIG_NAME = "SsakSsakChordAnalyzer-ListenTrial"
+
+
+def _is_listen_trial() -> bool:
+    """따로 만든 들어보기 시험판 실행 파일인지. 시험판은 설정 폴더와 실행 잠금을 따로 쓴다."""
+    if not getattr(sys, "frozen", False):
+        return False
+    try:
+        return os.path.basename(sys.executable).casefold() == LISTEN_TRIAL_EXE_NAME.casefold()
+    except (OSError, TypeError, ValueError):
+        return False
+
+
 class SingleInstance:
     """프로세스가 끝나면 OS가 잠금을 풀어 주므로 강제 종료 뒤에도 다시 켤 수 있다."""
 
@@ -167,7 +181,11 @@ class SingleInstance:
     DEFAULT_NAME = "SsakSsakChordAnalyzer.SingleInstance"
 
     def __init__(self, name: str = ""):
-        self.name = name or os.environ.get("SSAK_CHORD_INSTANCE_NAME", "").strip() or self.DEFAULT_NAME
+        if name:
+            self.name = name
+        else:
+            default = self.DEFAULT_NAME + ".ListenTrial" if _is_listen_trial() else self.DEFAULT_NAME
+            self.name = os.environ.get("SSAK_CHORD_INSTANCE_NAME", "").strip() or default
         self._handle = None
 
     def acquire(self) -> bool:
@@ -233,7 +251,7 @@ def default_config_dir() -> pathlib.Path:
     else:
         base = os.environ.get("XDG_CONFIG_HOME", "").strip()
         root = pathlib.Path(base) if base else (pathlib.Path.home() / ".config")
-    return root / "SsakSsakChordAnalyzer"
+    return root / (LISTEN_TRIAL_CONFIG_NAME if _is_listen_trial() else "SsakSsakChordAnalyzer")
 
 
 INSTALLER_APP_ID = "{E5C2A9F1-3B7D-4C8E-9A16-2D7F4B8C1E63}"  # installer.iss 의 MyAppId 와 같은 값(앞의 {{ 는 Inno 표기)
@@ -1328,7 +1346,14 @@ class App:
         self.refresh_buttons()
         # 탐색기에서 exe 아이콘 위에 파일을 끌어다 놓고 실행한 경우: 창이 뜬 뒤 선택만 해 둔다
         if startup_files:
-            self.q.put(lambda: self.handle_dropped_files(startup_files))
+            auto_analyze = os.environ.get("SSAK_CHORD_AUTO_ANALYZE", "").strip() == "1"
+
+            def open_startup():
+                self.handle_dropped_files(startup_files)
+                if auto_analyze and self.last_input and not self.busy:
+                    self.on_analyze()
+
+            self.q.put(open_startup)
 
         if enable_drop:
             self._drop_target = _Win32DropTarget(root, self.handle_dropped_files)
@@ -2501,7 +2526,8 @@ class App:
             self._show_as_text = False
             self._refresh_view()
         self.stop_listening(update_ui=False)
-        player = chord_player.ChordPlayer(segments, volume=self._listen_volume_value())
+        player = chord_player.ChordPlayer(segments, volume=self._listen_volume_value(),
+                                          tempo=self.result.get("tempo", 0))
         try:
             player.play(index)
         except chord_player.MidiUnavailable as exc:

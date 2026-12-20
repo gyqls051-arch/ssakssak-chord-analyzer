@@ -41,8 +41,6 @@ class MidiOut:
             winmm.midiOutReset.restype = ctypes.c_uint
             winmm.midiOutShortMsg.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
             winmm.midiOutShortMsg.restype = ctypes.c_uint
-            winmm.midiOutSetVolume.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-            winmm.midiOutSetVolume.restype = ctypes.c_uint
             handle = ctypes.c_void_p()
             result = winmm.midiOutOpen(ctypes.byref(handle), self._device_id, None, None, 0)
         except Exception as exc:  # DLL/API 없음 포함
@@ -71,16 +69,6 @@ class MidiOut:
         message = (status & 0xFF) | ((data1 & 0x7F) << 8) | ((data2 & 0x7F) << 16)
         self._winmm.midiOutShortMsg(self._handle, message)
 
-    def set_volume(self, level: int) -> None:
-        if self._handle is None:
-            return
-        value = int(round(max(0, min(100, level)) / 100 * 0xFFFF))
-        packed = value | (value << 16)
-        try:
-            self._winmm.midiOutSetVolume(self._handle, packed)
-        except Exception:
-            pass
-
     def program_change(self, program: int) -> None:
         self.short_msg(0xC0, program, 0)
 
@@ -106,10 +94,15 @@ class ChordPlayer:
     쉬는 동안에는 stop 이벤트를 기다리기만 해 CPU 를 쓰지 않는다.
     """
 
-    def __init__(self, segments, *, volume: int = DEFAULT_VOLUME, output_factory=None,
+    def __init__(self, segments, *, volume: int = DEFAULT_VOLUME, tempo: float = 0.0, output_factory=None,
                  clock=time.monotonic, wait=None, notes_fn=None, velocity: int = 80):
         self._segments = [(str(chord), float(t0), float(t1)) for chord, t0, t1 in segments]
         self._volume = self._clamp(volume)
+        try:
+            parsed_tempo = float(tempo)
+        except (TypeError, ValueError, OverflowError):
+            parsed_tempo = 0.0
+        self._tempo = parsed_tempo if parsed_tempo > 0 and parsed_tempo != float("inf") else 0.0
         self._output_factory = output_factory
         self._clock = clock
         self._wait_fn = wait
@@ -138,6 +131,10 @@ class ChordPlayer:
         with self._lock:
             return self._volume
 
+    @property
+    def tempo(self) -> float:
+        return self._tempo
+
     def is_playing(self) -> bool:
         with self._lock:
             return self._playing
@@ -161,7 +158,6 @@ class ChordPlayer:
         if output is not None:
             with self._io_lock:
                 if self._output is output:
-                    output.set_volume(volume)
                     output.control_change(7, round(volume * 127 / 100))
 
     def play(self, start_index: int = 0) -> bool:
@@ -185,7 +181,6 @@ class ChordPlayer:
             self._safe_close(output)
             raise MidiUnavailable(DEVICE_ERROR) from exc
         try:
-            output.set_volume(self._volume)
             output.program_change(EP_PROGRAM)
             output.control_change(7, round(self._volume * 127 / 100))
         except Exception:
@@ -269,6 +264,19 @@ class ChordPlayer:
                 except Exception:
                     pass
 
+    def _strike_times(self, t0: float, t1: float):
+        """4초 이상 길게 이어지는 코드는 빠르기를 알 때 마디(4박)마다 다시 친다."""
+        if self._tempo > 0 and t1 - t0 >= 4.0:
+            bar = 240.0 / self._tempo  # 4박 = 4 * 60 / BPM
+            if bar > 0:
+                times, at = [], t0
+                while at < t1 - 1e-9:
+                    times.append(at)
+                    at += bar
+                if times:
+                    return times
+        return [t0]
+
     def _run(self) -> None:
         output = self._output
         try:
@@ -281,12 +289,17 @@ class ChordPlayer:
                 self._notes_off(output)
                 notes = self._notes_for(chord)
                 if notes:
-                    with self._io_lock:
-                        if self._output is not output or self._stop.is_set():
-                            return
-                        self._active_notes = list(notes)
-                        for note in notes:
-                            output.note_on(note, self._velocity)
+                    for number, strike in enumerate(self._strike_times(t0, t1)):
+                        if number:
+                            if not self._wait_until(self._start_clock + strike):
+                                return
+                            self._notes_off(output)
+                        with self._io_lock:
+                            if self._output is not output or self._stop.is_set():
+                                return
+                            self._active_notes = list(notes)
+                            for note in notes:
+                                output.note_on(note, self._velocity)
                 if not self._wait_until(self._start_clock + t1):
                     return
                 self._notes_off(output)
