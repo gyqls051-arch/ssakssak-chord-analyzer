@@ -74,6 +74,13 @@ var
   SsakManifest: TArrayOfString;
   SsakLegacyExeRel, SsakLegacyDatRel, SsakLegacyAppDir, SsakBackupRootDir: String;
   SsakLegacyArtifactsRemoved, SsakInstallFinalized, SsakInstallStarted: Boolean;
+  SsakRegKeyExisted: Boolean;
+  SsakRegNames, SsakRegValues, SsakRegKinds: TArrayOfString;
+  SsakRegCount: Integer;
+  SsakRollbackTrusted: TArrayOfString;
+  SsakRollbackHasTrusted: Boolean;
+  SsakRollbackConflictLines: String;
+  SsakRollbackConflicts: Integer;
 
 const
   SSAK_MANIFEST_NAME = '.ssak-owned-files.txt';
@@ -740,35 +747,228 @@ begin
   end;
 end;
 
+function ContainsAnsi(const Data, Needle: AnsiString): Boolean;
+var
+  I, J, N: Integer;
+  Match: Boolean;
+begin
+  Result := False;
+  N := Length(Needle);
+  if (N = 0) or (Length(Data) < N) then
+    Exit;
+  for I := 1 to Length(Data) - N + 1 do
+    if Data[I] = Needle[1] then
+    begin
+      Match := True;
+      for J := 2 to N do
+        if Data[I + J - 1] <> Needle[J] then
+        begin
+          Match := False;
+          Break;
+        end;
+      if Match then
+      begin
+        Result := True;
+        Exit;
+      end;
+    end;
+end;
+
+function IsOurInnoUninstallPair(const ExePath, DatPath: String): Boolean;
+var
+  ExeData, DatData: AnsiString;
+begin
+  Result := False;
+  if (not FileExists(ExePath)) or (not FileExists(DatPath)) then
+    Exit;
+  if PathChainHasReparse(ExePath) or PathChainHasReparse(DatPath) then
+    Exit;
+  if not LoadStringFromFile(DatPath, DatData) then
+    Exit;
+  if Copy(DatData, 1, 24) <> 'Inno Setup Uninstall Log' then
+    Exit;
+  if not ContainsAnsi(DatData, ExpandConstant('{#MyAppId}')) then
+    Exit;
+  if not LoadStringFromFile(ExePath, ExeData) then
+    Exit;
+  if Copy(ExeData, 1, 2) <> 'MZ' then
+    Exit;
+  Result := True;
+end;
+
+procedure SnapshotUninstallRegistration;
+var
+  Key, Name, SVal: String;
+  Names: TArrayOfString;
+  I, DVal: DWord;
+begin
+  Key := UninstallRegistryKey;
+  SsakRegKeyExisted := RegKeyExists(HKEY_CURRENT_USER, Key);
+  SsakRegCount := 0;
+  SetArrayLength(SsakRegNames, 0);
+  SetArrayLength(SsakRegValues, 0);
+  SetArrayLength(SsakRegKinds, 0);
+  if not SsakRegKeyExisted then
+    Exit;
+  if not RegGetValueNames(HKEY_CURRENT_USER, Key, Names) then
+    Exit;
+  for I := 0 to GetArrayLength(Names) - 1 do
+  begin
+    Name := Names[I];
+    if RegQueryStringValue(HKEY_CURRENT_USER, Key, Name, SVal) then
+    begin
+      SetArrayLength(SsakRegNames, SsakRegCount + 1);
+      SetArrayLength(SsakRegValues, SsakRegCount + 1);
+      SetArrayLength(SsakRegKinds, SsakRegCount + 1);
+      SsakRegNames[SsakRegCount] := Name;
+      SsakRegValues[SsakRegCount] := SVal;
+      SsakRegKinds[SsakRegCount] := 's';
+      SsakRegCount := SsakRegCount + 1;
+    end
+    else if RegQueryDWordValue(HKEY_CURRENT_USER, Key, Name, DVal) then
+    begin
+      SetArrayLength(SsakRegNames, SsakRegCount + 1);
+      SetArrayLength(SsakRegValues, SsakRegCount + 1);
+      SetArrayLength(SsakRegKinds, SsakRegCount + 1);
+      SsakRegNames[SsakRegCount] := Name;
+      SsakRegValues[SsakRegCount] := IntToStr(DVal);
+      SsakRegKinds[SsakRegCount] := 'd';
+      SsakRegCount := SsakRegCount + 1;
+    end;
+  end;
+end;
+
+procedure RestoreUninstallRegistration;
+var
+  Key, Name: String;
+  Names: TArrayOfString;
+  I, J, DVal: Integer;
+  Found: Boolean;
+begin
+  Key := UninstallRegistryKey;
+  if not SsakRegKeyExisted then
+  begin
+    if RegKeyExists(HKEY_CURRENT_USER, Key) then
+      RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, Key);
+    Exit;
+  end;
+  if RegGetValueNames(HKEY_CURRENT_USER, Key, Names) then
+  begin
+    for I := 0 to GetArrayLength(Names) - 1 do
+    begin
+      Found := False;
+      for J := 0 to SsakRegCount - 1 do
+        if CompareText(Names[I], SsakRegNames[J]) = 0 then
+        begin
+          Found := True;
+          Break;
+        end;
+      if not Found then
+        RegDeleteValue(HKEY_CURRENT_USER, Key, Names[I]);
+    end;
+  end;
+  for I := 0 to SsakRegCount - 1 do
+  begin
+    if SsakRegKinds[I] = 'd' then
+    begin
+      DVal := StrToIntDef(SsakRegValues[I], 0);
+      RegWriteDWordValue(HKEY_CURRENT_USER, Key, SsakRegNames[I], DVal);
+    end
+    else
+      RegWriteStringValue(HKEY_CURRENT_USER, Key, SsakRegNames[I], SsakRegValues[I]);
+  end;
+end;
+
+procedure AddRollbackConflict(const Message: String);
+begin
+  SsakRollbackConflicts := SsakRollbackConflicts + 1;
+  SsakRollbackConflictLines := SsakRollbackConflictLines + Message + #13#10;
+  Log('Rollback conflict: ' + Message);
+end;
+
+function RollbackPackageHash(const Rel: String): String;
+var
+  I: Integer;
+  Line: String;
+begin
+  Result := '';
+  if not SsakRollbackHasTrusted then
+    Exit;
+  for I := 1 to GetArrayLength(SsakRollbackTrusted) - 1 do
+  begin
+    Line := SsakRollbackTrusted[I];
+    if (Length(Line) > 65) and (Copy(Line, Length(Line) - 64, 1) = #9) then
+      if CompareText(Copy(Line, 1, Length(Line) - 65), Rel) = 0 then
+      begin
+        Result := LowerCase(Copy(Line, Length(Line) - 63, 64));
+        Exit;
+      end;
+  end;
+end;
+
 procedure RestoreLegacyUninstallArtifacts;
 var
-  AppDir, ExeFull, DatFull, BExe, BDat: String;
+  AppDir, ExeFull, DatFull, BExe, BDat, ExeHash, DatHash: String;
 begin
   if not SsakLegacyArtifactsRemoved then
     Exit;
   AppDir := SsakLegacyAppDir;
+  if AppDir = '' then
+    AppDir := SsakBackupRootDir;
   ExeFull := AddBackslash(AppDir) + SsakLegacyExeRel;
   DatFull := AddBackslash(AppDir) + SsakLegacyDatRel;
   BExe := AddBackslash(AddBackslash(SsakBackupDir) + 'files') + SsakLegacyExeRel;
   BDat := AddBackslash(AddBackslash(SsakBackupDir) + 'files') + SsakLegacyDatRel;
-  if FileExists(BExe) and FileExists(BDat) and (not PathChainHasReparse(AppDir)) then
+  if (not FileExists(BExe)) or (not FileExists(BDat)) or PathChainHasReparse(AppDir) then
   begin
-    if FileExists(ExeFull) then DeleteFile(ExeFull);
-    if FileExists(DatFull) then DeleteFile(DatFull);
-    if FileCopy(BExe, ExeFull, False) and FileCopy(BDat, DatFull, False) then
+    AddRollbackConflict('Old uninstaller backup is unavailable; backup folder kept: ' + SsakBackupDir);
+    Exit;
+  end;
+  ExeHash := '';
+  DatHash := '';
+  try
+    ExeHash := GetSHA256OfFile(BExe);
+    DatHash := GetSHA256OfFile(BDat);
+  except
+    AddRollbackConflict('Old uninstaller backup is unreadable; backup folder kept: ' + SsakBackupDir);
+    Exit;
+  end;
+  if FileExists(ExeFull) or FileExists(DatFull) then
+  begin
+    if (FileExists(ExeFull) and FileExists(DatFull) and IsOurInnoUninstallPair(ExeFull, DatFull)) then
     begin
-      Log('Legacy uninstall pair restored after incomplete setup');
+      // New uninstaller pair created by the failed setup: safe to replace with the old backup pair.
+    end
+    else if (FileExists(ExeFull) and FileExists(DatFull)
+      and (GetSHA256OfFile(ExeFull) = ExeHash) and (GetSHA256OfFile(DatFull) = DatHash)) then
+    begin
       SsakLegacyArtifactsRemoved := False;
+      Exit;
+    end
+    else
+    begin
+      AddRollbackConflict('KEPT current file(s) at uninstaller path; old uninstaller pair remains in backup: ' + SsakBackupDir);
       Exit;
     end;
   end;
-  Log('Legacy uninstall pair restore failed; backup remains at ' + SsakBackupDir);
+  if (not FileCopy(BExe, ExeFull, False)) or (not FileCopy(BDat, DatFull, False)) then
+  begin
+    AddRollbackConflict('Could not restore old uninstaller pair from backup: ' + SsakBackupDir);
+    Exit;
+  end;
+  if (GetSHA256OfFile(ExeFull) = ExeHash) and (GetSHA256OfFile(DatFull) = DatHash) then
+  begin
+    Log('Legacy uninstall pair restored after incomplete setup');
+    SsakLegacyArtifactsRemoved := False;
+  end
+  else
+    AddRollbackConflict('Restored old uninstaller pair failed hash verification: ' + SsakBackupDir);
 end;
 
-procedure RestoreBackupFilesBestEffort(const Src, Dst: String);
+procedure RestoreBackupFilesBestEffort(const Src, Dst, RelDir: String);
 var
   R: TFindRec;
-  S, D: String;
+  S, D, Rel, CurHash, OldHash, NewHash: String;
 begin
   if not FindFirst(AddBackslash(Src) + '*', R) then
     Exit;
@@ -778,17 +978,58 @@ begin
       begin
         S := AddBackslash(Src) + R.Name;
         D := AddBackslash(Dst) + R.Name;
+        if RelDir = '' then
+          Rel := R.Name
+        else
+          Rel := RelDir + '\' + R.Name;
         if (R.Attributes and FILE_ATTRIBUTE_REPARSE_POINT) <> 0 then
           Continue;
         if (R.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
         begin
-          ForceDirectories(D);
-          RestoreBackupFilesBestEffort(S, D);
+          if FileExists(D) then
+            AddRollbackConflict('KEPT file where backup folder should be restored: ' + Rel)
+          else if DirExists(D) and PathChainHasReparse(D) then
+            AddRollbackConflict('KEPT linked folder during backup restore: ' + Rel)
+          else
+          begin
+            ForceDirectories(D);
+            RestoreBackupFilesBestEffort(S, D, Rel);
+          end;
         end
         else if FileExists(S) then
         begin
-          if not FileCopy(S, D, False) then
-            Log('Backup restore failed for ' + D);
+          if FileExists(S) and PathChainHasReparse(S) then
+            Continue;
+          if DirExists(D) or (FileExists(D) and PathChainHasReparse(D)) then
+          begin
+            AddRollbackConflict('KEPT current directory/link instead of restoring: ' + Rel);
+            Continue;
+          end;
+          if not FileExists(D) then
+          begin
+            if not FileCopy(S, D, False) then
+              AddRollbackConflict('Could not restore backup file: ' + Rel);
+          end
+          else
+          begin
+            try
+              CurHash := GetSHA256OfFile(D);
+              OldHash := GetSHA256OfFile(S);
+            except
+              AddRollbackConflict('Could not verify current/backup file; kept current: ' + Rel);
+              Continue;
+            end;
+            if CurHash = OldHash then
+              Continue;
+            NewHash := RollbackPackageHash(Rel);
+            if (NewHash <> '') and (CurHash = NewHash) then
+            begin
+              if not FileCopy(S, D, False) then
+                AddRollbackConflict('Could not restore old file (write failed); old copy remains in backup: ' + Rel);
+            end
+            else
+              AddRollbackConflict('KEPT user-edited/unknown current file; old copy remains in backup: ' + Rel);
+          end;
         end;
       end;
     until not FindNext(R);
@@ -797,20 +1038,86 @@ begin
   end;
 end;
 
+procedure RemoveNewPackageFiles(const AppDir: String);
+var
+  I: Integer;
+  Line, Rel, Hash, Dest, BFull: String;
+begin
+  if not SsakRollbackHasTrusted then
+    Exit;
+  for I := 1 to GetArrayLength(SsakRollbackTrusted) - 1 do
+  begin
+    Line := SsakRollbackTrusted[I];
+    if (Length(Line) <= 65) or (Copy(Line, Length(Line) - 64, 1) <> #9) then
+      Continue;
+    Rel := Copy(Line, 1, Length(Line) - 65);
+    Hash := LowerCase(Copy(Line, Length(Line) - 63, 64));
+    if (not IsSafeRelativePath(Rel)) or IsReservedControlPath(Rel) or (Rel = SSAK_PACKAGE_LIST_NAME) then
+      Continue;
+    Dest := AddBackslash(AppDir) + Rel;
+    BFull := AddBackslash(AddBackslash(SsakBackupDir) + 'files') + Rel;
+    if FileExists(BFull) then
+      Continue;
+    if not FileExists(Dest) then
+      Continue;
+    if PathChainHasReparse(Dest) then
+    begin
+      AddRollbackConflict('KEPT linked new package path during rollback: ' + Rel);
+      Continue;
+    end;
+    try
+      if LowerCase(GetSHA256OfFile(Dest)) = Hash then
+      begin
+        if not DeleteFile(Dest) then
+          AddRollbackConflict('Could not remove new package file created by failed install: ' + Rel);
+      end;
+    except
+      AddRollbackConflict('Could not check new package file during rollback: ' + Rel);
+    end;
+  end;
+end;
+
 procedure DeinitializeSetup();
+var
+  RollbackRoot, ConflictPath: String;
 begin
   if not SsakInstallFinalized then
   begin
-    if SsakInstallStarted and (SsakBackupDir <> '') and (SsakBackupRootDir <> '') then
-      RestoreBackupFilesBestEffort(AddBackslash(SsakBackupDir) + 'files', SsakBackupRootDir);
+    RollbackRoot := SsakBackupRootDir;
+    if RollbackRoot = '' then
+      RollbackRoot := SsakLegacyAppDir;
+    SsakRollbackConflicts := 0;
+    SsakRollbackConflictLines := '';
+    SsakRollbackHasTrusted := False;
+    if RollbackRoot <> '' then
+    begin
+      if LoadStringsFromFile(AddBackslash(RollbackRoot) + SSAK_PACKAGE_LIST_NAME, SsakRollbackTrusted) then
+      begin
+        if (GetArrayLength(SsakRollbackTrusted) > 0) and (SsakRollbackTrusted[0] = SSAK_PACKAGE_HEADER) then
+          SsakRollbackHasTrusted := True;
+      end;
+    end;
+    if (SsakInstallStarted or SsakLegacyArtifactsRemoved) and (SsakBackupDir <> '') and (RollbackRoot <> '') then
+      RestoreBackupFilesBestEffort(AddBackslash(SsakBackupDir) + 'files', RollbackRoot, '');
     if SsakLegacyArtifactsRemoved then
       RestoreLegacyUninstallArtifacts;
+    if SsakInstallStarted and (SsakBackupDir <> '') and (RollbackRoot <> '') then
+      RemoveNewPackageFiles(RollbackRoot);
+    if (SsakInstallStarted or SsakLegacyArtifactsRemoved) then
+      RestoreUninstallRegistration;
+    if SsakRollbackConflicts > 0 then
+    begin
+      ConflictPath := AddBackslash(SsakBackupDir) + 'rollback-conflicts.txt';
+      if SsakBackupDir <> '' then
+        SaveStringToFile(ConflictPath, SsakRollbackConflictLines, False);
+      Log('Inno rollback completed with ' + IntToStr(SsakRollbackConflicts) + ' conflicts; old copies remain in backup');
+    end;
   end;
 end;
 
 // 기존 설치의 제거 프로그램은 이름만으로 지우지 않는다. 이 앱의 HKCU 제거 등록이 가리키는
-// uninsNNN.exe와 같은 이름의 .dat가 한 쌍으로 있고, 폴더에 다른 unins 파일이 없을 때만
-// 백업 확인 뒤 지운다. 불명확하면 원본을 보존하고 설치를 멈춘다. 지운 뒤 실패하면 되돌린다.
+// uninsNNN.exe/.dat가 유일한 쌍이고, .dat 내용이 이 앱의 AppId이며, 실행 파일이 이 앱 이름을
+// 포함한 Inno 제거기이고, 백업과 현재 바이트가 같을 때만 지운다. 불명확하면 원본 보존·중단한다.
 function RemoveLegacyUninstallArtifacts(const AppDir: String): String;
 var
   R: TFindRec;
@@ -879,6 +1186,11 @@ begin
     Result := '기존 제거 프로그램 경로에 링크가 있어 설치를 멈췄습니다. 기존 파일은 그대로 두었습니다.';
     Exit;
   end;
+  if not IsOurInnoUninstallPair(ExeFull, DatFull) then
+  begin
+    Result := '기존 제거 프로그램의 소유·내용을 확인하지 못해 설치를 멈췄습니다. 기존 파일은 그대로 두었습니다. 지원 안내를 확인해 주세요.';
+    Exit;
+  end;
   if SsakBackupDir = '' then
   begin
     Result := '기존 제거 프로그램을 백업하지 못해 설치를 멈췄습니다. 기존 파일은 그대로 두었습니다.';
@@ -891,22 +1203,32 @@ begin
     Result := '기존 제거 프로그램 백업을 확인하지 못해 설치를 멈췄습니다. 기존 파일은 그대로 두었습니다.';
     Exit;
   end;
+  try
+    if (GetSHA256OfFile(ExeFull) <> GetSHA256OfFile(BExe)) or (GetSHA256OfFile(DatFull) <> GetSHA256OfFile(BDat)) then
+    begin
+      Result := '기존 제거 프로그램이 백업 뒤 바뀌어 설치를 멈췄습니다. 기존 파일은 그대로 두었습니다.';
+      Exit;
+    end;
+  except
+    Result := '기존 제거 프로그램의 무결성을 확인하지 못해 설치를 멈췄습니다. 기존 파일은 그대로 두었습니다.';
+    Exit;
+  end;
   SsakLegacyExeRel := ExeName;
   SsakLegacyDatRel := DatName;
   SsakLegacyAppDir := AppDir;
+  SsakLegacyArtifactsRemoved := True;
   if (not DeleteFile(DatFull)) or FileExists(DatFull) then
   begin
+    RestoreLegacyUninstallArtifacts;
     Result := '기존 제거 로그를 정리하지 못해 설치를 멈췄습니다. 기존 제거 프로그램은 그대로 두었습니다.';
     Exit;
   end;
   if (not DeleteFile(ExeFull)) or FileExists(ExeFull) then
   begin
-    if not FileCopy(BDat, DatFull, False) then
-      Log('Rollback of legacy uninstall log failed');
+    RestoreLegacyUninstallArtifacts;
     Result := '기존 제거 프로그램을 정리하지 못해 설치를 멈췄습니다. 기존 제거 프로그램은 그대로 두었습니다.';
     Exit;
   end;
-  SsakLegacyArtifactsRemoved := True;
 end;
 
 function CheckInstallDir(const Dir: String): String;
@@ -973,6 +1295,7 @@ begin
       Exit;
     end;
   end;
+  SnapshotUninstallRegistration;
   Result := PrepareTransitionBackup(AppDir);
   if Result = '' then
     Result := RemoveLegacyUninstallArtifacts(AppDir);
