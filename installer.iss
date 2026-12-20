@@ -13,6 +13,9 @@
   #define MyOutputBaseFilename "SsakSsakChordAnalyzer-Test-Setup"
   #define MyAppUserModelID "SsakKimchi.ChordAnalyzer.Test"
   #define MySettingsDirName "SsakSsakChordAnalyzer-Test"
+  ; 앱의 단일 실행 잠금 이름(gui.py 의 SingleInstance 이름 앞에 Local\). 앱 안 업데이트 때 앱이 끝나기를 기다리는 데 쓴다.
+  ; 시험용은 오너가 쓰는 실제 앱을 기다리지 않도록 이름이 다르다. 시험 앱은 SSAK_CHORD_INSTANCE_NAME 으로 같은 이름을 쓴다.
+  #define MyAppMutex "Local\SsakSsakChordAnalyzer.SingleInstance.Test"
 #else
   ; AppId 는 앱 고유 식별자. 한 번 정한 뒤 바꾸지 않는다(바꾸면 업데이트가 아니라 별도 앱으로 설치된다).
   #define MyAppId "{{E5C2A9F1-3B7D-4C8E-9A16-2D7F4B8C1E63}"
@@ -22,14 +25,13 @@
   #define MyAppUserModelID "SsakKimchi.ChordAnalyzer"
   ; 앱이 설정과 최근 분석을 저장하는 폴더(%LOCALAPPDATA%\SsakSsakChordAnalyzer). 무설치판과 같은 폴더를 이어 쓴다.
   #define MySettingsDirName "SsakSsakChordAnalyzer"
+  #define MyAppMutex "Local\SsakSsakChordAnalyzer.SingleInstance"
 #endif
 
 #define MyAppVersion "1.0.3"
 #define MyAppExeName "SsakSsakChordAnalyzer.exe"
 ; 폴더형 빌드 결과(dist\SsakSsakChordAnalyzer\). 옛 파일 정리 목록(keep-list.txt)도 그 안에 있다(scripts\make_keep_list.py).
 #define MyDistDir "SsakSsakChordAnalyzer"
-; 앱의 단일 실행 잠금 이름(gui.py 의 SingleInstance 이름 앞에 Local\). 앱 안 업데이트 때 앱이 끝나기를 기다리는 데 쓴다.
-#define MyAppMutex "Local\SsakSsakChordAnalyzer.SingleInstance"
 #define MyRepoURL "https://github.com/gyqls051-arch/ssakssak-chord-analyzer"
 ; 제거 확인 문구에 쓰는 기록 이름. 앱이 %LOCALAPPDATA% 에 저장하는 것.
 #define MyDataName "최근 기록"
