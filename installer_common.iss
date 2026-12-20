@@ -441,7 +441,11 @@ begin
           ScanOwnedFiles(Full, Rel, BackupFilesDir)
         else if not ((RelDir = '') and ((CompareText(R.Name, SSAK_MANIFEST_NAME) = 0) or IsUninstallerFile(R.Name))) then
         begin
-          Hash := LowerCase(GetSHA256OfFile(Full));
+          try
+            Hash := LowerCase(GetSHA256OfFile(Full));
+          except
+            Hash := '';
+          end;
           if Hash = '' then
             Log('Manifest: unreadable ' + Rel)
           else
@@ -455,7 +459,11 @@ begin
                 AddManifestLine(Rel, Hash)
               else
               begin
-                BHash := LowerCase(GetSHA256OfFile(BFull));
+                try
+                  BHash := LowerCase(GetSHA256OfFile(BFull));
+                except
+                  BHash := '';
+                end;
                 if BHash <> Hash then
                   AddManifestLine(Rel, Hash);
               end;
@@ -572,13 +580,17 @@ begin
     end;
     if FileExists(Full) and (not DirExists(Full)) then
     begin
-      if LowerCase(GetSHA256OfFile(Full)) = Hash then
-      begin
-        if not DeleteFile(Full) then
-          Log('Uninstall: failed to delete ' + Rel);
-      end
-      else
-        Log('Uninstall: kept changed file ' + Rel);
+      try
+        if LowerCase(GetSHA256OfFile(Full)) = Hash then
+        begin
+          if not DeleteFile(Full) then
+            Log('Uninstall: failed to delete ' + Rel);
+        end
+        else
+          Log('Uninstall: kept changed file ' + Rel);
+      except
+        Log('Uninstall: unreadable file kept ' + Rel);
+      end;
     end;
   end;
   if not PathChainHasReparse(ManifestPath) then
