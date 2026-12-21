@@ -1749,7 +1749,9 @@ class App:
         else:
             title, text = "음원을 여기에 끌어다 놓으세요", "[음원 열기]로 골라도 됩니다."
             note = ("음원은 이 PC 안에서만 분석하고 밖으로 보내지 않습니다.\n"
-                    "결과는 참고용 근사치이며, 파일은 저장 단추를 눌렀을 때만 만듭니다.")
+                    "코드·조성·BPM은 채보 초안을 가볍게 참고할 때 쓰는 추정치입니다.\n"
+                    "결과를 원곡과 대조하고 원곡의 저작권을 지켜 주세요.\n"
+                    "파일은 저장 단추를 눌렀을 때만 만듭니다.")
         self.guide_title.configure(text=title)
         self.guide_text.configure(text=text)
         self.guide_cta.pack_forget()
