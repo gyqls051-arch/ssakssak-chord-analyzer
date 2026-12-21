@@ -1057,12 +1057,27 @@ begin
   end;
 end;
 
-function UndoQuarantinedDat(const DatFull, Side, PlacedHash: String; HadDat: Boolean): Boolean;
+function IsLegacyPairIntactForMutatedReset(const ExeFull, DatFull, BExe, ExpectedDatHash: String): Boolean;
+begin
+  Result := False;
+  if (ExpectedDatHash = '') or (not FileExists(BExe)) then Exit;
+  if (not IsRegularNoReparse(ExeFull)) or (not IsRegularNoReparse(DatFull)) then Exit;
+  if PathChainHasReparse(ExtractFileDir(ExeFull)) or PathChainHasReparse(ExtractFileDir(DatFull)) then Exit;
+  try
+    Result := (LowerCase(GetSHA256OfFile(ExeFull)) = LowerCase(GetSHA256OfFile(BExe)))
+      and (LowerCase(GetSHA256OfFile(DatFull)) = LowerCase(ExpectedDatHash));
+  except
+    Result := False;
+  end;
+end;
+
+function UndoQuarantinedDat(const DatFull, Side, PlacedHash: String; HadDat, DatPlacedOk: Boolean; var RestoredDatHash: String): Boolean;
 var
   CurHash, HookScript: String;
   ResultCode: Integer;
 begin
   Result := True;
+  RestoredDatHash := '';
 #ifdef SSAK_TEST_AFTER_BACKUP_HOOK
   HookScript := GetEnv('SSAK_TEST_BEFORE_UNDO_SCRIPT');
   if HookScript <> '' then
@@ -1077,9 +1092,18 @@ begin
   begin
     AddPrepareConflict('Quarantine undo: parent path is linked; kept both: ' + DatFull); Result := False; Exit;
   end;
-  if FileExists(DatFull) or DirExists(DatFull) then
+  if (not DatPlacedOk) or (PlacedHash = '') then
   begin
-    if (not IsRegularNoReparse(DatFull)) then
+    // 배치 실패(CopyOk=False) 또는 신원 없는 대상은 백업과 같은 바이트라도 절대 삭제하지 않는다.
+    if FileExists(DatFull) or DirExists(DatFull) then
+    begin
+      AddPrepareConflict('Quarantine undo: DAT was not placed by us and destination exists; kept both: ' + DatFull + ' / ' + Side);
+      Result := False; Exit;
+    end;
+  end
+  else if FileExists(DatFull) or DirExists(DatFull) then
+  begin
+    if not IsRegularNoReparse(DatFull) then
     begin
       AddPrepareConflict('Quarantine undo: current DAT is not a regular file; kept both: ' + DatFull); Result := False; Exit;
     end;
@@ -1088,7 +1112,7 @@ begin
     except
       AddPrepareConflict('Quarantine undo: could not hash current DAT; kept both: ' + DatFull); Result := False; Exit;
     end;
-    if (PlacedHash = '') or (CurHash <> LowerCase(PlacedHash)) then
+    if (not DatPlacedOk) or (PlacedHash = '') or (CurHash <> LowerCase(PlacedHash)) then
     begin
       AddPrepareConflict('Quarantine undo: current DAT differs from our placed copy; kept both: ' + DatFull); Result := False; Exit;
     end;
@@ -1116,6 +1140,16 @@ begin
       else
       begin
         AddPrepareConflict('Quarantine undo: could not restore changed DAT from sidecar without overwrite: ' + Side + ' / ' + DatFull);
+        Result := False;
+      end;
+    end;
+    if Result then
+    begin
+      try
+        RestoredDatHash := LowerCase(GetSHA256OfFile(DatFull));
+      except
+        RestoredDatHash := '';
+        AddPrepareConflict('Quarantine undo: could not hash restored DAT: ' + DatFull);
         Result := False;
       end;
     end;
@@ -1190,9 +1224,23 @@ begin
   Result := '';
   ExeFull := AddBackslash(AppDir) + ExeName;
   DatFull := AddBackslash(AppDir) + DatName;
-  if (not FileExists(ExeFull)) or PathChainHasReparse(ExeFull) then
+  if (not FileExists(ExeFull)) or PathChainHasReparse(ExeFull) or DirExists(ExeFull) then
   begin
+    AddPrepareConflict('Legacy uninstaller: EXE missing, folder, or linked before removal: ' + ExeName);
     Result := '검증된 기존 제거 프로그램을 정리하지 못해 설치를 멈췄습니다. 기존 파일은 그대로 두었습니다.';
+    Exit;
+  end;
+  try
+    if (not IsInnoUninstallerExe(ExeFull)) or (not FileExists(BExe))
+      or (LowerCase(GetSHA256OfFile(ExeFull)) <> LowerCase(GetSHA256OfFile(BExe))) then
+    begin
+      AddPrepareConflict('Legacy uninstaller: EXE identity/hash mismatch before removal: ' + ExeName);
+      Result := '검증된 기존 제거 프로그램의 신원을 다시 확인하지 못해 설치를 멈췄습니다. 기존 파일은 그대로 두었습니다.';
+      Exit;
+    end;
+  except
+    AddPrepareConflict('Legacy uninstaller: EXE identity could not be verified: ' + ExeName);
+    Result := '검증된 기존 제거 프로그램의 신원을 확인하지 못해 설치를 멈췄습니다. 기존 파일은 그대로 두었습니다.';
     Exit;
   end;
   DeleteOk := True;
@@ -1252,7 +1300,10 @@ var
   RegisteredExe, ExeName, DatName, ExeFull, DatFull, BExe, BDat, Side: String;
   RecExe, RecDat, RecExeHash, RecDatHash, BExeHash, BDatHash, ExeHash: String;
   RecValid, HadDat, DatChanged, Quarantined, CopyOk, HashOk: Boolean;
+  RestoredDatHash: String;
   IO: Integer;
+  HookScript: String;
+  ResultCode: Integer;
 begin
   Result := '';
   RecValid := LoadInstallRecord(AppDir, RecExe, RecDat, RecExeHash, RecDatHash);
@@ -1359,9 +1410,9 @@ begin
       if not FileCopy(BDat, DatFull, True) then CopyOk := False;
     if not CopyOk then
     begin
-      if UndoQuarantinedDat(DatFull, Side, BDatHash, HadDat) then
+      if UndoQuarantinedDat(DatFull, Side, '', HadDat, False, RestoredDatHash) then
       begin
-        if SsakPrepareConflictCount = 0 then SsakPrepareMutated := False
+        if (SsakPrepareConflictCount = 0) and IsLegacyPairIntactForMutatedReset(ExeFull, DatFull, BExe, RestoredDatHash) then SsakPrepareMutated := False
       end
       else
         Log('Prepare rollback: quarantine undo failed; backup kept: ' + SsakBackupDir);
@@ -1379,9 +1430,9 @@ begin
 #endif
     if not HashOk then
     begin
-      if UndoQuarantinedDat(DatFull, Side, BDatHash, HadDat) then
+      if UndoQuarantinedDat(DatFull, Side, BDatHash, HadDat, True, RestoredDatHash) then
       begin
-        if SsakPrepareConflictCount = 0 then SsakPrepareMutated := False
+        if (SsakPrepareConflictCount = 0) and IsLegacyPairIntactForMutatedReset(ExeFull, DatFull, BExe, RestoredDatHash) then SsakPrepareMutated := False
       end
       else
         Log('Prepare rollback: quarantine undo failed; backup kept: ' + SsakBackupDir);
@@ -1389,13 +1440,21 @@ begin
       Exit;
     end;
     Quarantined := True;
+#ifdef SSAK_TEST_AFTER_BACKUP_HOOK
+    HookScript := GetEnv('SSAK_TEST_AFTER_QUARANTINE_COPY_SCRIPT');
+    if HookScript <> '' then
+    begin
+      if (not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), '-NoProfile -ExecutionPolicy Bypass -File "' + HookScript + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0) then
+        RaiseException('QA after-quarantine-copy test hook failed');
+    end;
+#endif
   end;
   if not IsOurInnoDat(DatFull) then
   begin
     if Quarantined then
-      if UndoQuarantinedDat(DatFull, Side, BDatHash, HadDat) then
+      if UndoQuarantinedDat(DatFull, Side, BDatHash, HadDat, True, RestoredDatHash) then
       begin
-        if SsakPrepareConflictCount = 0 then SsakPrepareMutated := False
+        if (SsakPrepareConflictCount = 0) and IsLegacyPairIntactForMutatedReset(ExeFull, DatFull, BExe, RestoredDatHash) then SsakPrepareMutated := False
       end
       else
         Log('Prepare rollback: quarantine undo failed; backup kept: ' + SsakBackupDir);
@@ -1404,10 +1463,11 @@ begin
   end;
   if not IsInnoUninstallerExe(ExeFull) then
   begin
+    AddPrepareConflict('Legacy uninstaller: EXE failed Inno identity recheck after DAT quarantine: ' + ExeName);
     if Quarantined then
-      if UndoQuarantinedDat(DatFull, Side, BDatHash, HadDat) then
+      if UndoQuarantinedDat(DatFull, Side, BDatHash, HadDat, True, RestoredDatHash) then
       begin
-        if SsakPrepareConflictCount = 0 then SsakPrepareMutated := False
+        if (SsakPrepareConflictCount = 0) and IsLegacyPairIntactForMutatedReset(ExeFull, DatFull, BExe, RestoredDatHash) then SsakPrepareMutated := False
       end
       else
         Log('Prepare rollback: quarantine undo failed; backup kept: ' + SsakBackupDir);
@@ -1417,9 +1477,9 @@ begin
   if not ProbeReplaceable(DatFull) then
   begin
     if Quarantined then
-      if UndoQuarantinedDat(DatFull, Side, BDatHash, HadDat) then
+      if UndoQuarantinedDat(DatFull, Side, BDatHash, HadDat, True, RestoredDatHash) then
       begin
-        if SsakPrepareConflictCount = 0 then SsakPrepareMutated := False
+        if (SsakPrepareConflictCount = 0) and IsLegacyPairIntactForMutatedReset(ExeFull, DatFull, BExe, RestoredDatHash) then SsakPrepareMutated := False
       end
       else
         Log('Prepare rollback: quarantine undo failed; backup kept: ' + SsakBackupDir);
@@ -1429,9 +1489,11 @@ begin
   if not ProbeReplaceable(ExeFull) then
   begin
     if Quarantined then
-      if UndoQuarantinedDat(DatFull, Side, BDatHash, HadDat) then
+      AddPrepareConflict('Legacy uninstaller: EXE probe conflict after DAT quarantine: ' + ExeName);
+    if Quarantined then
+      if UndoQuarantinedDat(DatFull, Side, BDatHash, HadDat, True, RestoredDatHash) then
       begin
-        if SsakPrepareConflictCount = 0 then SsakPrepareMutated := False
+        if (SsakPrepareConflictCount = 0) and IsLegacyPairIntactForMutatedReset(ExeFull, DatFull, BExe, RestoredDatHash) then SsakPrepareMutated := False
       end
       else
         Log('Prepare rollback: quarantine undo failed; backup kept: ' + SsakBackupDir);
@@ -1441,9 +1503,9 @@ begin
   Result := RemoveVerifiedLegacyPair(AppDir, ExeName, DatName, BExe, BDat);
   if (Result <> '') and Quarantined then
   begin
-    if UndoQuarantinedDat(DatFull, Side, BDatHash, HadDat) then
+    if UndoQuarantinedDat(DatFull, Side, BDatHash, HadDat, True, RestoredDatHash) then
     begin
-      if SsakPrepareConflictCount = 0 then SsakPrepareMutated := False
+      if (SsakPrepareConflictCount = 0) and IsLegacyPairIntactForMutatedReset(ExeFull, DatFull, BExe, RestoredDatHash) then SsakPrepareMutated := False
     end
     else
       Log('Prepare rollback: quarantine undo failed; backup kept: ' + SsakBackupDir);
