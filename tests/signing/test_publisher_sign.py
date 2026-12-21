@@ -159,6 +159,7 @@ def test_keygen_fills_only_an_empty_public_key(tmp_path, capsys):
 def test_sign_command_writes_a_channel_file_the_app_accepts(tmp_path, monkeypatch, capsys):
     key_file = temp_key(tmp_path, monkeypatch)
     pub = ps.public_hex(ps.load_key(key_file))
+    monkeypatch.setattr(ps.pu, "PUBLIC_KEY", pub)
     setup = setup_file(tmp_path)
     size, digest = values(setup)
     monkeypatch.setattr(ps, "tag_commit", lambda version, repo=ps.ROOT: SOURCE)
@@ -215,25 +216,42 @@ def test_sign_refuses_a_key_that_does_not_match_the_public_key_in_the_app(tmp_pa
 
 
 class _Done:
-    def __init__(self, code=0, err=""):
-        self.returncode, self.stderr, self.stdout = code, err, ""
+    def __init__(self, code=0, err="", out=""):
+        self.returncode, self.stderr, self.stdout = code, err, out
 
 
-def test_attestation_check_pins_repository_tag_commit_and_workflow(tmp_path):
-    """서명 전에 gh 로 확인하는 것: 이 파일이 우리 저장소 · 그 태그 · 그 커밋 · release.yml 에서 나왔는가."""
+def test_attestation_check_pins_repository_tag_commit_and_workflow(tmp_path, monkeypatch):
+    """서명 전에 gh 버전과 저장소 · 태그 · 커밋 · release.yml 출처를 확인한다."""
+    monkeypatch.delenv("GH_PATH", raising=False)
     seen = []
     setup = setup_file(tmp_path)
-    assert ps.verify_attestation(setup, "1.2.0", SOURCE, runner=lambda cmd, **k: seen.append(cmd) or _Done()) is None
-    cmd = seen[0]
+
+    def run_gh(cmd, **kwargs):
+        seen.append(cmd)
+        if cmd == ["gh", "--version"]:
+            return _Done(out="gh version 2.102.0")
+        return _Done()
+
+    assert ps.verify_attestation(setup, "1.2.0", SOURCE, runner=run_gh) is None
+    assert len(seen) == 2 and seen[0] == ["gh", "--version"]
+    cmd = seen[1]
     assert cmd[:3] == ["gh", "attestation", "verify"] and cmd[3] == str(setup)
     pairs = {cmd[i]: cmd[i + 1] for i in range(4, len(cmd) - 1) if cmd[i].startswith("--")}
     assert pairs["--repo"] == pu.REPOSITORY and pairs["--source-ref"] == "refs/tags/v1.2.0" and pairs["--source-digest"] == SOURCE
     assert pairs["--signer-workflow"] == f"{pu.REPOSITORY}/.github/workflows/release.yml"
 
 
-def test_attestation_failure_or_missing_gh_blocks_signing(tmp_path):
+def test_attestation_failure_or_missing_gh_blocks_signing(tmp_path, monkeypatch):
+    monkeypatch.delenv("GH_PATH", raising=False)
     setup = setup_file(tmp_path)
-    assert "빌드 증명" in ps.verify_attestation(setup, "1.2.0", SOURCE, runner=lambda cmd, **k: _Done(1, "no matching attestation"))
+
+    def reject_attestation(cmd, **kwargs):
+        if cmd == ["gh", "--version"]:
+            return _Done(out="gh version 2.102.0")
+        assert cmd[:3] == ["gh", "attestation", "verify"]
+        return _Done(1, "no matching attestation")
+
+    assert "빌드 증명" in ps.verify_attestation(setup, "1.2.0", SOURCE, runner=reject_attestation)
 
     def no_gh(cmd, **k):
         raise FileNotFoundError("gh")
@@ -331,7 +349,10 @@ def test_release_workflow_attests_the_setup_with_least_privilege():
     assert workflow.index("actions/attest-build-provenance@") < workflow.index("Publish release")
 
 
-def test_the_shipped_public_key_slot_is_empty_until_the_owner_fills_it():
+def test_the_shipped_public_key_is_used_by_the_publisher_verifier():
     import update_product
 
-    assert update_product.PUBLIC_KEY == "" and pu.PUBLIC_KEY == ""
+    if not re.fullmatch(r"[0-9a-f]{64}", update_product.PUBLIC_KEY):
+        pytest.fail("The product must embed an Ed25519 public key")
+    if pu.PUBLIC_KEY != update_product.PUBLIC_KEY:
+        pytest.fail("The publisher verifier must use the product's embedded public key")
