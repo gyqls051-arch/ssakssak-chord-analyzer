@@ -78,6 +78,8 @@ jobs:
             --hidden-import matplotlib.backends.backend_agg gui.py
 
       - name: Write keep-list.txt (old files the installer may clean up)
+        env:
+          PYTHONIOENCODING: utf-8
         run: python scripts/make_keep_list.py dist/SsakSsakChordAnalyzer
 
       - name: Install pinned Inno Setup
@@ -114,6 +116,7 @@ jobs:
 
       - name: Build installer
         env:
+          PYTHONIOENCODING: utf-8
           SSAK_SIGN_PFX: ${{ startsWith(github.ref, 'refs/tags/') && secrets.SSAK_SIGN_PFX || '' }}
           SSAK_SIGN_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/') && secrets.SSAK_SIGN_PASSWORD || '' }}
           SSAK_SIGN_PRODUCT: 싹싹곡분석
