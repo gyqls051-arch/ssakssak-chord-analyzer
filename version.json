@@ -1,10 +1,9 @@
 {
-  "latest_version": "1.0.3",
+  "latest_version": "1.0.4",
   "min_supported_version": "1.0.0",
   "killswitch": false,
   "killswitch_message": "",
-  "download_url": "https://github.com/gyqls051-arch/ssakssak-chord-analyzer/releases/latest",
-  "release_notes": "설정 창과 분석 실패 창에 문제 보내기 단추 추가",
-  "release_tag": "v1.0.3",
-  "sha256": "8167e75041c281a66622cf14ade412c735cc4e62673c262c757a34e5e80795fc"
+  "download_url": "https://github.com/gyqls051-arch/ssakssak-chord-analyzer/releases/tag/v1.0.4",
+  "release_notes": "설치 전환과 제거 시 사용자 파일 보존 및 실패 복구 개선",
+  "release_tag": "v1.0.4"
 }

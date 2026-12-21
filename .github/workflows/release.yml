@@ -8,7 +8,7 @@ on:
       - 'release/**'
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -16,35 +16,47 @@ concurrency:
 
 jobs:
   build:
-    name: Build exe and publish release
+    name: Build and verify release files
     runs-on: windows-latest
+    # 설치 파일의 GitHub 빌드 증명(attestation)을 남기려고 id-token · attestations 만 더 준다. 릴리스 쓰기 권한은 publish 에만 있다.
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
     env:
       SSAK_SIGN_THUMBPRINT: ${{ vars.SSAK_SIGN_THUMBPRINT }}
       SSAK_SIGN_TIMESTAMP: ${{ vars.SSAK_SIGN_TIMESTAMP }}
       SSAK_RELEASE_BUILD: "1"
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.13.6'  # requirements-release.txt, 고지와 같아야 한다
 
-      - name: Verify tag matches APP_VERSION
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Verify tag matches APP_VERSION, version_info.txt and installer.iss
+        id: ver
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}" -replace '^v',''
           $app = (Select-String -Path version.py -Pattern 'APP_VERSION = "([^"]+)"').Matches.Groups[1].Value
-          if ($tag -ne $app) { throw "version mismatch: tag=$tag version.py=$app" }
+          if ($app -notmatch '^(0|[1-9][0-9]{0,5})(\.(0|[1-9][0-9]{0,5})){2}$') { throw "invalid APP_VERSION: $app" }
           $info = (Select-String -Path version_info.txt -Pattern "'ProductVersion','([^']+)'").Matches.Groups[1].Value
           if ($info -ne $app) { throw "version mismatch: version_info.txt=$info version.py=$app" }
-          "APP_VERSION=$app" >> $env:GITHUB_ENV
+          $iss = (Select-String -Path installer.iss -Pattern '#define MyAppVersion "([^"]+)"').Matches.Groups[1].Value
+          if ($iss -ne $app) { throw "version mismatch: installer.iss=$iss version.py=$app" }
+          if ($env:GITHUB_REF -like 'refs/tags/*') {
+            $refName = $env:GITHUB_REF_NAME
+            if ($refName -ne "v$app") { throw "version mismatch: tag=$refName version.py=$app" }
+          }
+          "version=$app" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "APP_VERSION=$app" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt -c requirements-release.txt pyinstaller==6.21.0
+          pip install -r requirements.txt -c requirements-release.txt pyinstaller==6.21.0 pytest==8.4.2
 
       - name: Run tests
         shell: pwsh
@@ -52,6 +64,8 @@ jobs:
           python test_analyze.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m unittest discover -s tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pytest tests/signing -q -p no:cacheprovider
 
       - name: Collect third-party licenses
         shell: pwsh
@@ -59,28 +73,94 @@ jobs:
 
       - name: Build exe
         run: |
-          pyinstaller --noconfirm --onefile --windowed --version-file version_info.txt --icon "assets/brand/app.ico" --add-data "assets/brand;assets/brand" --add-data "assets/ui;assets/ui" --add-data "fonts;fonts" --add-data "dist/THIRD_PARTY_LICENSES_FULL.txt;." --name "SsakSsakChordAnalyzer" `
+          pyinstaller --noconfirm --onedir --windowed --version-file version_info.txt --icon "assets/brand/app.ico" --add-data "assets/brand;assets/brand" --add-data "assets/ui;assets/ui" --add-data "fonts;fonts" --add-data "dist/THIRD_PARTY_LICENSES_FULL.txt;." --name "SsakSsakChordAnalyzer" `
             --collect-all librosa --collect-all soundfile --collect-all audioread `
             --hidden-import matplotlib.backends.backend_agg gui.py
 
-      - name: Sign and verify update executable
+      - name: Write keep-list.txt (old files the installer may clean up)
+        run: python scripts/make_keep_list.py dist/SsakSsakChordAnalyzer
+
+      - name: Install pinned Inno Setup
+        shell: pwsh
+        run: |
+          $url = "https://github.com/jrsoftware/issrc/releases/download/is-6_7_1/innosetup-6.7.1.exe"
+          $expected = "4d11e8050b6185e0d49bd9e8cc661a7a59f44959a621d31d11033124c4e8a7b0"
+          $installer = Join-Path $env:RUNNER_TEMP "innosetup-6.7.1.exe"
+          Invoke-WebRequest -Uri $url -OutFile $installer
+          $actual = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "Inno Setup SHA-256 mismatch: $actual" }
+          Start-Process -FilePath $installer -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/SP-" -Wait
+          if (-not (Test-Path -LiteralPath "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) { throw "Inno Setup 6.7.1 was not installed" }
+
+      - name: Sign and verify app executable
+        id: signapp
+        if: startsWith(github.ref, 'refs/tags/')
         env:
           SSAK_SIGN_PFX: ${{ secrets.SSAK_SIGN_PFX }}
           SSAK_SIGN_PASSWORD: ${{ secrets.SSAK_SIGN_PASSWORD }}
+          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
         shell: pwsh
         run: |
-          if (-not ($env:SSAK_SIGN_THUMBPRINT + $env:SSAK_SIGN_TIMESTAMP + $env:SSAK_SIGN_PFX + $env:SSAK_SIGN_PASSWORD).Trim()) {
+          $configured = @($env:SSAK_SIGN_THUMBPRINT, $env:SSAK_SIGN_TIMESTAMP, $env:SSAK_SIGN_PFX, $env:SSAK_SIGN_PASSWORD) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+          if (@($configured).Count -eq 0) {
             Write-Output "::warning::Code-signing is not configured; building an unsigned manual-update release."
+            "signed=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           } else {
-            $info = (Select-String -Path version.py -Pattern 'APP_VERSION = "([^"]+)"').Matches.Groups[1].Value
-            ./tools/sign_release.ps1 -Artifact "dist/SsakSsakChordAnalyzer.exe" -Product "SsakSsak Chord Analyzer" -Version $info
+            ./tools/sign_release.ps1 -Artifact "dist/SsakSsakChordAnalyzer/SsakSsakChordAnalyzer.exe" -Product "싹싹곡분석" -Version $env:RELEASE_VERSION
+            "signed=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            $sha = (Get-FileHash -LiteralPath "dist/SsakSsakChordAnalyzer/SsakSsakChordAnalyzer.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+            "app_sha256=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           }
+
+      - name: Build installer
+        env:
+          SSAK_SIGN_PFX: ${{ startsWith(github.ref, 'refs/tags/') && secrets.SSAK_SIGN_PFX || '' }}
+          SSAK_SIGN_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/') && secrets.SSAK_SIGN_PASSWORD || '' }}
+          SSAK_SIGN_PRODUCT: 싹싹곡분석
+          SSAK_SIGN_VERSION: ${{ steps.ver.outputs.version }}
+          SIGNED: ${{ steps.signapp.outputs.signed }}
+        shell: pwsh
+        run: |
+          # 서명 뒤 실행 파일 해시로 신뢰 배포 목록을 다시 만든다.
+          python scripts/make_keep_list.py dist/SsakSsakChordAnalyzer
+          if ($LASTEXITCODE -ne 0) { throw "make_keep_list failed" }
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          $isccArgs = @("installer.iss")
+          if ($env:SIGNED -eq "true") {
+            $ps = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+            $signTool = '/Sssak=$q' + $ps + '$q -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $q' + (Join-Path $PWD "tools\inno_sign.ps1") + '$q $f'
+            $isccArgs = @("/DSigned=1", $signTool, "installer.iss")
+          }
+          & $iscc @isccArgs
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+
+      - name: Verify signed installer and bundled app
+        if: steps.signapp.outputs.signed == 'true'
+        env:
+          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+          APP_SHA256: ${{ steps.signapp.outputs.app_sha256 }}
+        shell: pwsh
+        run: |
+          ./tools/sign_release.ps1 -Artifact "dist/SsakSsakChordAnalyzer-Setup.exe" -Product "싹싹곡분석" -Version $env:RELEASE_VERSION -VerifyOnly
+          $bundled = (Get-FileHash -LiteralPath "dist/SsakSsakChordAnalyzer/SsakSsakChordAnalyzer.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($bundled -ne $env:APP_SHA256) { throw "The signed app executable changed while building the installer" }
+
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist/SsakSsakChordAnalyzer/*" -DestinationPath "dist/SsakSsakChordAnalyzer-Portable.zip" -Force
+
+      - name: Attest Setup.exe build provenance
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/SsakSsakChordAnalyzer-Setup.exe
 
       # 서명이 파일 내용을 바꾸므로 해시는 반드시 서명 뒤에 만든다
       - name: Write SHA256SUMS
         shell: pwsh
         run: |
-          $files = "dist/SsakSsakChordAnalyzer.exe", "LICENSE", "THIRD_PARTY_LICENSES.md", "dist/THIRD_PARTY_LICENSES_FULL.txt", "README.md"
+          $files = "dist/SsakSsakChordAnalyzer-Portable.zip", "dist/SsakSsakChordAnalyzer-Setup.exe", "LICENSE", "THIRD_PARTY_LICENSES.md", "dist/THIRD_PARTY_LICENSES_FULL.txt", "README.md"
           $lines = foreach ($f in $files) {
             "{0}  {1}" -f (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLowerInvariant(), (Split-Path $f -Leaf)
           }
@@ -88,28 +168,58 @@ jobs:
 
       - name: Upload build for inspection
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: chord-build
           path: |
-            dist/SsakSsakChordAnalyzer.exe
+            dist/SsakSsakChordAnalyzer-Portable.zip
+            dist/SsakSsakChordAnalyzer-Setup.exe
             dist/THIRD_PARTY_LICENSES_FULL.txt
           retention-days: 3
 
-      # 초안까지만 만든다. LGPL 소스 묶음을 더하고 확인한 뒤 사람이 공개한다.
-      - name: Publish release
+      - name: Upload release files
         if: startsWith(github.ref, 'refs/tags/')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-files
+          path: |
+            dist/SsakSsakChordAnalyzer-Portable.zip
+            dist/SsakSsakChordAnalyzer-Setup.exe
+            dist/SHA256SUMS.txt
+            dist/THIRD_PARTY_LICENSES_FULL.txt
+          if-no-files-found: error
+          retention-days: 3
+
+  # 초안까지만 만든다. LGPL 소스 묶음을 더하고 확인한 뒤 사람이 공개한다.
+  publish:
+    name: Publish draft release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-files
+          path: dist
+      - name: Publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
         shell: pwsh
         run: |
-          $ver = $env:APP_VERSION
-          gh release create "${{ github.ref_name }}" `
-            --repo ${{ github.repository }} `
+          $refName = $env:GITHUB_REF_NAME
+          $ver = $env:RELEASE_VERSION
+          if ($refName -ne "v$ver") { throw "release tag and build version differ: $refName / $ver" }
+          gh release create $refName `
+            --repo $env:GITHUB_REPOSITORY `
             --title "싹싹곡분석 v$ver" `
             --notes-file RELEASE_NOTES.md `
             --draft `
-            "dist/SsakSsakChordAnalyzer.exe" `
+            "dist/SsakSsakChordAnalyzer-Portable.zip" `
+            "dist/SsakSsakChordAnalyzer-Setup.exe" `
             "dist/SHA256SUMS.txt" `
             "LICENSE" `
             "THIRD_PARTY_LICENSES.md" `
