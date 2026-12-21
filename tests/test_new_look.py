@@ -1,5 +1,6 @@
 """새 화면: 상태마다 보이는 것, 작은 창, 글자 대비, 실행 파일에 묶이는 것. 네트워크에 접속하지 않는다."""
 from dataclasses import fields
+import os
 from pathlib import Path
 import re
 import sys
@@ -49,8 +50,47 @@ class ScreenTest(TempAppTest):
 
     def test_window_icon_has_every_size(self):
         app = self.show()
-        ui_kit.set_window_icon(app.root)  # 작은 것 하나를 늘려 쓰면 작업 표시줄에서 눈이 흐려진다
+        # App 이 첫 창을 만들 때 스스로 앱 그림을 붙인다 (캡처·시험에서도 기본 깃털이 남지 않는다)
         self.assertEqual([i.width() for i in app.root._brand_icon], [16, 20, 24, 32, 40, 48, 64, 128, 256])
+        ui_kit.set_window_icon(app.root)
+        self.assertEqual([i.width() for i in app.root._brand_icon], [16, 20, 24, 32, 40, 48, 64, 128, 256])
+
+    def test_dialog_uses_brand_icon_and_title_bar_style(self):
+        app = self.show()
+        win = app.dialog("시험 안내", "제목", "본문", [("확인", None)])
+        self.assertIsNotNone(win)
+        self.assertTrue(win._ssak_title_bar_bound)
+        win.event_generate("<Escape>")
+        app.root.update()
+
+    def test_short_path_keeps_file_and_folder_names(self):
+        path = "C:/Users/user/AppData/Local/Temp/ssak-chord-capture-song-abc/테스트 곡.wav"
+        self.assertEqual(gui._short_path(path), "ssak-chord-capture-song-abc/테스트 곡.wav")
+        self.assertEqual(gui._short_path("C:/a.wav"), "a.wav")
+        self.assertEqual(gui._short_path(""), "")
+
+    def test_header_shows_short_path_and_tooltip_has_full_path(self):
+        app = self.show()
+        path = str(self.song("테스트 곡.wav"))
+        analyze_file(app, path)
+        app.root.update()
+        shown = app.path_label.cget("text")
+        self.assertNotIn(os.path.dirname(os.path.dirname(path)), shown)
+        self.assertTrue(shown.endswith("/테스트 곡.wav") or shown == "테스트 곡.wav", shown)
+        self.assertEqual(app._full_path, path)
+        self.assertEqual(app._path_tooltip._text_getter(), path)
+
+    def test_first_screen_puts_open_button_and_steps_in_the_middle(self):
+        app = self.show()
+        self.assertTrue(app.guide_cta.winfo_ismapped())
+        self.assertEqual(app.guide_cta.cget("text"), "음원 열기")
+        self.assertTrue(app.guide_steps.winfo_ismapped())
+        for word in ("열기", "분석", "저장"):
+            self.assertIn(word, app.guide_steps.cget("text"))
+        app.set_file(str(self.song("a.wav")))
+        app.root.update()
+        self.assertFalse(app.guide_cta.winfo_ismapped())
+        self.assertTrue(app.guide_steps.winfo_ismapped())
 
     def test_header_and_notice_tell_which_song_is_shown(self):
         app = self.show()
@@ -118,14 +158,18 @@ class ScreenTest(TempAppTest):
         analyze_file(app, self.song(LONG), {**_sample_result(LONG), "key_label": "D# Major 또는 C Minor"})
         app._export_done("이미지", "C:/" + LONG, "", None)
         buttons = (app.open_btn, app.settings_btn, app.recent_combo, app.clear_recent_btn, app.view_btn, app.analyze_btn,
-                   app.sevenths_check, app.doc_btn, app.image_btn, app.midi_btn, app.folder_btn, app.key_label,
-                   app.meta_label, app.title_label)
+                   app.listen_btn, app.listen_volume, app.sevenths_check, app.doc_btn, app.image_btn, app.midi_btn,
+                   app.folder_btn, app.key_label, app.meta_label, app.title_label)
         for size in ((640, 420), (760, 560), (860, 600), (960, 700), (1500, 900)):
             app.root.geometry("{}x{}".format(*map(app.px, size)))
             app.root.update()
             right, bottom = app.root.winfo_rootx() + app.root.winfo_width(), app.adbar.winfo_rooty()
             for w in buttons:
-                with self.subTest(size=size, widget=str(w.cget("text") if w is not app.recent_combo else "recent")):
+                try:
+                    label = str(w.cget("text"))
+                except tk.TclError:
+                    label = w.winfo_class()
+                with self.subTest(size=size, widget=label):
                     self.assertTrue(w.winfo_ismapped())
                     self.assertGreaterEqual(w.winfo_width(), w.winfo_reqwidth())
                     self.assertLessEqual(w.winfo_rootx() + w.winfo_width(), right)
@@ -141,6 +185,7 @@ class ScreenTest(TempAppTest):
         app.settings_btn.invoke()
         app.root.update()
         self.assertFalse(app.main.winfo_ismapped())
+        self.assertEqual(str(app.report_btn.cget("style")), "Line.TButton")
         for w in (app.auto_update_check, app.update_btn, app.clear_suppression_btn, app.settings_close_btn,
                   app.storage_warning, app.report_btn):
             self.assertTrue(w.winfo_ismapped())
@@ -170,7 +215,8 @@ class ScreenTest(TempAppTest):
         # 보이는 순서대로, 광고는 끝. 뒤에 가려진 글 칸에는 들르지 않는다
         self.assertEqual([w for w in reached if w is not app.root], [
             app.open_btn, app.settings_btn, app.recent_combo, app.clear_recent_btn, app.view_btn, app.sevenths_check,
-            app.analyze_btn, app.cards.canvas, app.doc_btn, app.image_btn, app.midi_btn, app.ad_banner_label])
+            app.analyze_btn, app.listen_btn, app.listen_volume, app.cards.canvas, app.doc_btn, app.image_btn,
+            app.midi_btn, app.ad_banner_label])
 
 
 class ThemeTest(unittest.TestCase):
@@ -210,10 +256,12 @@ class PackageTest(unittest.TestCase):
         self.assertEqual(ui_kit.APP_NAME, "싹싹곡분석")
         info = (ROOT / "version_info.txt").read_text(encoding="utf-8")
         self.assertIn(f"'FileDescription','{ui_kit.APP_NAME}'", info)
-        # 이미 나간 판의 업데이트 검사가 이 글자를 그대로 비교한다
-        self.assertIn("'ProductName','SsakSsak Chord Analyzer'", info)
+        # exe 속성의 제품명은 한글 표시 이름과 같고, 업데이트 검사·서명 검증도 같은 값을 쓴다.
+        self.assertIn(f"'ProductName','{ui_kit.APP_NAME}'", info)
+        self.assertIn(f"'InternalName','{ui_kit.APP_NAME}'", info)
         source = (ROOT / "gui.py").read_text(encoding="utf-8")
-        self.assertIn('"SsakSsakChordAnalyzer.exe", "portable", "SsakSsak Chord Analyzer"', source)
+        import update_product
+        self.assertEqual(update_product.EXE_NAME, "SsakSsakChordAnalyzer.exe")
         for default in ("messagebox", "Malgun", "TkDefaultFont"):
             self.assertNotIn(default, source)
 

@@ -124,15 +124,45 @@ def tint_title_bar(win, theme: Theme, color: str) -> None:
     """Windows 제목줄을 화면과 같은 색으로 맞춘다. 지원하지 않는 Windows 에서는 기본 색이 남는다."""
     if sys.platform != "win32":
         return
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+        user32.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        user32.GetAncestor.restype = ctypes.c_void_p
+        dwmapi.DwmSetWindowAttribute.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint]
+        dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+    except (AttributeError, OSError):
+        return
+
     def colorref(value: str) -> int:
         return int(value[5:7] + value[3:5] + value[1:3], 16)
-    try:
-        hwnd = ctypes.windll.user32.GetAncestor(win.winfo_id(), 2)
-        for attribute, value in ((20, int(theme.dark)), (35, colorref(color)), (36, colorref(theme.ink))):
-            data = ctypes.c_int(value)
-            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attribute, ctypes.byref(data), 4)
-    except (AttributeError, OSError):
-        pass
+
+    def apply() -> None:
+        try:
+            hwnd = user32.GetAncestor(win.winfo_id(), 2)  # Tk 바깥 틀(제목줄이 있는 창)
+        except (tk.TclError, AttributeError, OSError):
+            return
+        if not hwnd:
+            return
+        current_theme, current_color = getattr(win, "_ssak_title_bar", (theme, color))
+        dark = ctypes.c_int(int(current_theme.dark))
+        # Windows 10 2004 이후는 20, 그 앞 1909 까지는 19 다. 둘 다 안 되면 조용히 넘어간다.
+        if dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark)) != 0:
+            dwmapi.DwmSetWindowAttribute(hwnd, 19, ctypes.byref(dark), ctypes.sizeof(dark))
+        for attribute, value in ((34, colorref(current_theme.bg)), (35, colorref(current_color)),
+                                 (36, colorref(current_theme.ink))):
+            data = ctypes.c_uint(value)
+            dwmapi.DwmSetWindowAttribute(hwnd, attribute, ctypes.byref(data), ctypes.sizeof(data))
+
+    win._ssak_title_bar = (theme, color)
+    apply()
+    # Tk 는 창을 처음 보일 때 제목줄이 있는 바깥 틀을 만든다. 보인 뒤에 한 번 더 맞춘다.
+    if not getattr(win, "_ssak_title_bar_bound", False):
+        try:
+            win._ssak_title_bar_bound = True
+            win.bind("<Map>", lambda event: apply() if event.widget is win else None, add="+")
+        except (tk.TclError, AttributeError):
+            pass
 
 
 _fonts_added = False
@@ -381,6 +411,11 @@ class Kit:
         """안내창의 바탕과 제목줄."""
         win.title(title)
         win.configure(bg=self.theme.bg)
+        root = self.root
+        if not getattr(root, "_brand_icon", None):
+            set_window_icon(root)
+        if win is not root:
+            win.iconphoto(False, *root._brand_icon)
         tint_title_bar(win, self.theme, self.theme.bg)
 
 
@@ -424,6 +459,8 @@ class ChordCards(ttk.Frame):
     def __init__(self, master, kit: Kit):
         super().__init__(master)
         self.kit, self.cells, self.note = kit, [], ""
+        self.current = None
+        self.on_card_click = None
         t = kit.theme
         self.bar = ttk.Scrollbar(self, orient="vertical", command=self._scroll)
         self.bar.pack(side="right", fill="y")
@@ -433,7 +470,7 @@ class ChordCards(ttk.Frame):
         self.canvas.pack(side="left", fill="both", expand=True)
         self.canvas.bind("<Configure>", lambda _e: self._layout())
         self.canvas.bind("<MouseWheel>", lambda e: self._scroll("scroll", -round(e.delta / 120) * 4, "units"))
-        self.canvas.bind("<Button-1>", lambda _e: self.canvas.focus_set())
+        self.canvas.bind("<Button-1>", self._on_click)
         for key, args in (("Up", ("scroll", -4, "units")), ("Down", ("scroll", 4, "units")),
                           ("Prior", ("scroll", -1, "pages")), ("Next", ("scroll", 1, "pages")),
                           ("Home", ("moveto", 0)), ("End", ("moveto", 1))):
@@ -443,9 +480,70 @@ class ChordCards(ttk.Frame):
         """cells: [(코드 이름, 시간 글자), ...], note: 맨 아래 설명."""
         if cells == self.cells and note == self.note:
             return
-        self.cells, self.note = cells, note
+        self.cells, self.note, self.current = cells, note, None
         self._layout()
         self._scroll("moveto", 0)
+
+    def set_current(self, index):
+        """지금 들리는 코드 칸을 표시하고, 화면 밖이면 보이도록 따라 움직인다."""
+        if index is not None and not (0 <= index < len(self.cells)):
+            index = None
+        if index == self.current:
+            return
+        self.current = index
+        self._draw()
+        if index is not None:
+            self._scroll_to(index)
+
+    def index_at(self, x, y):
+        """캔버스 좌표(x, y)에 있는 코드 칸 번호. 칸 사이 여백이면 None."""
+        if not hasattr(self, "card") or not self.cells:
+            return None
+        px, w, h = self.kit.px, self.card[0], self.card[1]
+        step = h + self.gap
+        cx, cy = self.canvas.canvasx(x), self.canvas.canvasy(y)
+        column = int((cx - px(4)) // (w + self.gap))
+        row = int((cy - px(2)) // step)
+        if not (0 <= column < self.columns) or row < 0:
+            return None
+        left, top = px(4) + column * (w + self.gap), px(2) + row * step
+        if not (left <= cx <= left + w and top <= cy <= top + h):
+            return None
+        index = row * self.columns + column
+        return index if index < len(self.cells) else None
+
+    def _on_click(self, event):
+        self.canvas.focus_set()
+        index = self.index_at(event.x, event.y)
+        if index is not None and self.on_card_click is not None:
+            self.on_card_click(index)
+            return "break"
+        return None
+
+    def _scroll_to(self, index):
+        if not hasattr(self, "card") or not self.columns:
+            return
+        px, h = self.kit.px, self.card[1]
+        top = px(2) + (index // self.columns) * (h + self.gap)
+        bottom = top + h
+        canvas = self.canvas
+        view_top, view_h = canvas.canvasy(0), canvas.winfo_height()
+        if view_h <= 1:
+            return
+        view_bottom = view_top + view_h
+        if top < view_top:
+            new_top = top - px(12)
+        elif bottom > view_bottom:
+            new_top = bottom - view_h + px(12)
+        else:
+            return
+        region = str(canvas.cget("scrollregion")).split()
+        total = float(region[3]) if len(region) == 4 else 0.0
+        if total <= 0:
+            return
+        new_top = max(0.0, min(new_top, max(0.0, total - view_h)))
+        canvas.yview_moveto(new_top / total)
+        self._draw()
 
     def _layout(self):
         """한 줄에 몇 칸이 들어가는지, 전체 높이가 얼마인지 정한다."""
@@ -484,16 +582,117 @@ class ChordCards(ttk.Frame):
         first = max(0, int(top // step))
         last = int((top + canvas.winfo_height()) // step) + 1
         box = self.kit.box(w, h, px(18), t.band)
+        current_box = self.kit.box(w, h, px(18), t.point_soft, t.point_strong)
         for i in range(first * self.columns, min(len(self.cells), last * self.columns)):
             chord, when = self.cells[i]
             row, column = divmod(i, self.columns)
             x, y = px(4) + column * (w + self.gap), px(2) + row * step
             silent = chord == "N.C."
-            canvas.create_image(x, y, image=box, anchor="nw", tags="card")
+            tags = ("card", "current") if i == self.current else ("card",)
+            canvas.create_image(x, y, image=current_box if i == self.current else box, anchor="nw", tags=tags)
             canvas.create_text(x + px(15), y + px(12), text=when, anchor="nw",
-                               font=self.kit.small, fill=t.muted, tags="card")
+                               font=self.kit.small, fill=t.muted, tags=tags)
             canvas.create_text(x + px(14), y + px(32), text=chord, anchor="nw", font=self.kit.chord,
-                               fill=t.faint if silent else t.ink, tags="card")
+                               fill=t.faint if silent else t.ink, tags=tags)
+
+
+class VolumeScale(tk.Canvas):
+    """작은 소리 크기 조절(0~100). 색은 테마에서만 가져온다."""
+
+    def __init__(self, master, kit: Kit, value: int = 70, command=None):
+        self.kit, self._command = kit, command
+        self._value = max(0, min(100, int(round(float(value)))))
+        super().__init__(master, width=kit.px(96), height=kit.px(24), bg=kit.theme.bg,
+                         highlightthickness=kit.px(2), highlightbackground=kit.theme.bg,
+                         highlightcolor=kit.theme.point_strong, takefocus=1, bd=0)
+        self.bind("<Configure>", lambda _e: self._draw())
+        self.bind("<Button-1>", self._on_click)
+        self.bind("<B1-Motion>", self._on_drag)
+        self.bind("<Left>", lambda _e: self._step(-5))
+        self.bind("<Right>", lambda _e: self._step(5))
+        self.bind("<Home>", lambda _e: self.set(0))
+        self.bind("<End>", lambda _e: self.set(100))
+        self.bind("<FocusIn>", lambda _e: self._draw())
+        self.bind("<FocusOut>", lambda _e: self._draw())
+        self._draw()
+
+    def get(self) -> int:
+        return self._value
+
+    def set(self, value, notify: bool = True) -> int:
+        new = max(0, min(100, int(round(float(value)))))
+        changed = new != self._value
+        self._value = new
+        self._draw()
+        if changed and notify and self._command is not None:
+            self._command(new)
+        return new
+
+    def _from_x(self, x: int) -> int:
+        pad = self.kit.px(10)
+        width = max(1, (self.winfo_width() if self.winfo_width() > 1 else int(self.cget("width"))) - 2 * pad)
+        return max(0, min(100, int(round((x - pad) / width * 100))))
+
+    def _on_click(self, event):
+        self.focus_set()
+        self.set(self._from_x(event.x))
+        return "break"
+
+    def _on_drag(self, event):
+        self.set(self._from_x(event.x))
+        return "break"
+
+    def _step(self, delta: int):
+        self.set(self._value + delta)
+        return "break"
+
+    def _draw(self):
+        self.delete("all")
+        w = self.winfo_width() if self.winfo_width() > 1 else int(self.cget("width"))
+        h = self.winfo_height() if self.winfo_height() > 1 else int(self.cget("height"))
+        px, t = self.kit.px, self.kit.theme
+        pad, y = px(10), h // 2
+        x = pad + round((w - 2 * pad) * self._value / 100)
+        self.create_line(pad, y, w - pad, y, width=px(4), fill=t.pill, capstyle="round")
+        if self._value > 0:
+            self.create_line(pad, y, x, y, width=px(4), fill=t.point, capstyle="round")
+        r = px(6)
+        self.create_oval(x - r, y - r, x + r, y + r, fill=t.knob, outline=t.point_strong, width=px(2))
+
+
+class Tooltip:
+    """마우스를 올리면 전체 글을 보여 주는 작은 창. 키보드 초점은 가져가지 않는다."""
+
+    def __init__(self, widget, text_getter, kit: Kit):
+        self.widget, self._text_getter, self.kit, self._tip = widget, text_getter, kit, None
+        widget.bind("<Enter>", self._show, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
+        widget.bind("<Destroy>", self._hide, add="+")
+
+    def _show(self, _event=None):
+        text = self._text_getter()
+        if not text or self._tip is not None:
+            return
+        t = self.kit.theme
+        tip = tk.Toplevel(self.widget)
+        tip.wm_overrideredirect(True)
+        tk.Label(tip, text=text, bg=t.bg, fg=t.ink, font=self.kit.small, justify="left",
+                 padx=self.kit.px(10), pady=self.kit.px(6), highlightthickness=self.kit.px(1),
+                 highlightbackground=t.border).pack()
+        tip.update_idletasks()
+        x = min(self.widget.winfo_rootx(), tip.winfo_screenwidth() - tip.winfo_reqwidth() - self.kit.px(8))
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + self.kit.px(4)
+        tip.geometry(f"+{max(0, x)}+{max(0, y)}")
+        self._tip = tip
+
+    def _hide(self, _event=None):
+        if self._tip is not None:
+            try:
+                self._tip.destroy()
+            except tk.TclError:
+                pass
+            self._tip = None
 
 
 def show_notice(root, heading: str, text: str) -> None:

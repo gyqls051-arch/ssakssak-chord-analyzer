@@ -1,5 +1,7 @@
 # 공용 폴더의 원본과 바이트 단위로 같아야 하는 사본 — 줄바꿈 변환 금지
 LICENSE -text
 ssak_update.py -text
-ssak_installer.py -text
+publisher_update.py -text
+update_controller.py -text
+installer_common.iss -text
 *.bat text eol=crlf

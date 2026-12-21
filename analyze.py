@@ -957,7 +957,7 @@ def save_midi(segments, midi_path: str, tempo_bpm: float = 0, key: str = ""):
                         clocks_per_tick=24)  # 4/4
     if key:
         mf.addKeySignature(0, 0, *key_signature(key))
-    mf.addProgramChange(0, 0, 0, 0)  # Acoustic Grand Piano
+    mf.addProgramChange(0, 0, 0, 4)  # Electric Piano 1 (앱에서 듣는 소리와 같은 악기)
 
     written = 0
     for chord, t0, t1 in segments:

@@ -107,7 +107,7 @@ def _make_real_app(tmp_dir: Path, *, start_ipc: bool = False, enable_drop: bool 
         return None
 
     with mock.patch.object(ssak_update, "check_for_update", side_effect=fake_check), \
-            mock.patch.object(gui.UpdateClient, "recover"):
+            mock.patch.object(gui.UpdateController, "announce_outcome", return_value=""):
         app = gui.App(root, config_dir=tmp_dir, start_ipc=start_ipc,
                       enable_drop=enable_drop, startup_files=startup_files,
                       enable_warmup=False)
@@ -122,7 +122,7 @@ class UpdateAlertPrefsTest(unittest.TestCase):
             try:
                 self.assertTrue(app.auto_update_var.get())
                 self.assertEqual(len(checks), 1)
-                self.assertIs(checks[0]["kwargs"]["client"], app._update_client)
+                self.assertNotIn("client", checks[0]["kwargs"])
                 self.assertFalse(checks[0]["kwargs"]["manual"])
                 self.assertTrue(checks[0]["kwargs"]["prefs"].auto_check_enabled)
 
@@ -150,10 +150,10 @@ class UpdateAlertPrefsTest(unittest.TestCase):
             try:
                 self.assertFalse(app.auto_update_var.get())
                 self.assertEqual(len(checks), 1)
-                # 안전 확인 1회만 수행 (client=None, 내려받기 없음)
-                self.assertIsNone(checks[0]["kwargs"]["client"])
+                # 안전 확인 1회만 수행 (내려받기 없음)
+                self.assertNotIn("client", checks[0]["kwargs"])
                 app.dialog = mock.Mock()
-                app._update_client.begin = mock.Mock()
+                app._update.start = mock.Mock()
 
                 # 새 버전·강제 업데이트·수동 안내는 모두 무시 (알리지도 내려받지도 않음)
                 for kind in ("new_version", "force_update", "manual_update", "uptodate", "error"):
@@ -165,7 +165,7 @@ class UpdateAlertPrefsTest(unittest.TestCase):
                     })
                     app._drain_queues()
                 app.dialog.assert_not_called()
-                app._update_client.begin.assert_not_called()
+                app._update.start.assert_not_called()
 
                 # killswitch는 예외: 기존 사용 중지 안내를 그대로 표시
                 checks[0]["on_result"]({
@@ -196,14 +196,14 @@ class UpdateAlertPrefsTest(unittest.TestCase):
                 with mock.patch.object(ssak_update, "check_for_update") as check:
                     app.check_updates()
                 self.assertTrue(check.call_args.kwargs["manual"])
-                self.assertIs(check.call_args.kwargs["client"], app._update_client)
+                self.assertNotIn("client", check.call_args.kwargs)
 
                 # 수동 확인 결과에 버전 번호·변경 내용·7일 안 보기·이 버전 건너뛰기 표시
                 on_result = check.call_args.args[2]
                 on_result({
                     "kind": "manual_update",
-                    "latest": "1.0.2",
-                    "release_tag": "v1.0.2",
+                    "latest": "1.99.2",
+                    "release_tag": "v1.99.2",
                     "message": "디지털 서명이 없어 수동 안내합니다.",
                     "release_notes": "- m4a 안내 정리\n- 최근 분석 저장",
                     "manual_url": RELEASES,
@@ -212,8 +212,8 @@ class UpdateAlertPrefsTest(unittest.TestCase):
                 app._drain_queues()
                 app.dialog.assert_called_once()
                 _, heading, body, buttons = app.dialog.call_args.args
-                self.assertIn("1.0.2", heading)
-                self.assertIn(f"{gui.APP_VERSION} → 1.0.2", body)
+                self.assertIn("1.99.2", heading)
+                self.assertIn(f"{gui.APP_VERSION} → 1.99.2", body)
                 self.assertIn("최근 분석 저장", body)
                 self.assertIn("시작 시 자동 업데이트 확인이 꺼져 있습니다", body)
                 btn_map = dict(buttons)
@@ -230,7 +230,7 @@ class UpdateAlertPrefsTest(unittest.TestCase):
                 # "이 버전 건너뛰기" 클릭 → skipped_version 저장
                 btn_map["이 버전 건너뛰기"]()
                 loaded2 = ssak_update.load_alert_prefs(prefs_path)
-                self.assertEqual(loaded2.skipped_version, "1.0.2")
+                self.assertEqual(loaded2.skipped_version, "1.99.2")
             finally:
                 _close_app(app)
 
@@ -243,7 +243,7 @@ class UpdateAlertPrefsTest(unittest.TestCase):
             root, app, checks = _make_real_app(cfg)
             try:
                 app.dialog = mock.Mock()
-                app._update_client.begin = mock.Mock()
+                app._update.start = mock.Mock()
 
                 # 건너뛴 1.0.2 자동 알림은 표시하지 않고 내려받지도 않음
                 checks[0]["on_result"]({
@@ -264,7 +264,7 @@ class UpdateAlertPrefsTest(unittest.TestCase):
                     "required": False,
                 })
                 app._drain_queues()
-                app._update_client.begin.assert_not_called()
+                app._update.start.assert_not_called()
 
                 # 더 새 버전(1.0.3)은 다시 알림
                 checks[0]["on_result"]({
@@ -457,7 +457,7 @@ class StatePersistenceTest(unittest.TestCase):
                 root = tk.Tk()
                 root.attributes("-alpha", 0.0)
                 with mock.patch.object(ssak_update, "check_for_update", return_value=None), \\
-                     mock.patch.object(gui.UpdateClient, "recover"):
+                     mock.patch.object(gui.UpdateController, "announce_outcome", return_value=""):
                     app = gui.App(root, start_ipc=False, enable_drop=False, enable_warmup=False)
                 root.update()
 
@@ -508,7 +508,7 @@ class StatePersistenceTest(unittest.TestCase):
                 root = tk.Tk()
                 root.withdraw()
                 with mock.patch.object(ssak_update, "check_for_update", side_effect=fake_check), \\
-                     mock.patch.object(gui.UpdateClient, "recover"):
+                     mock.patch.object(gui.UpdateController, "announce_outcome", return_value=""):
                     app = gui.App(root, start_ipc=False, enable_drop=False, enable_warmup=False)
                 root.update_idletasks()
 
