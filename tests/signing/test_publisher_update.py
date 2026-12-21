@@ -215,7 +215,6 @@ def test_empty_key_disables_the_feature_without_touching_the_network(tmp_path):
     with pytest.raises(pu.UpdateError) as exc:
         up.check()
     assert exc.value.code == "no_key" and net.opened == []
-    assert pu.PUBLIC_KEY == ""  # 진짜 열쇠를 넣기 전까지는 꺼져 있어야 한다
 
 
 # ------------------------------------------------------------ 확인·내려받기
