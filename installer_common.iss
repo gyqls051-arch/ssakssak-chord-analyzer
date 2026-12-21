@@ -81,6 +81,9 @@ var
   SsakRollbackHasTrusted: Boolean;
   SsakRollbackConflictLines: String;
   SsakRollbackConflicts: Integer;
+  SsakGeneratedPairRecorded: Boolean;
+  SsakRecordedPairName, SsakRecordedPairExeHash, SsakRecordedPairDatHash: String;
+  SsakPrepareConflictCount: Integer;
 
 const
   SSAK_MANIFEST_NAME = '.ssak-owned-files.txt';
@@ -101,6 +104,8 @@ procedure WriteOwnedManifest(const AppDir: String); forward;
 procedure RemoveOwnedInstalledFiles(const AppDir: String); forward;
 procedure WriteInstallRecord(const AppDir: String); forward;
 procedure AddRollbackConflict(const Message: String); forward;
+procedure RecordGeneratedUninstallerPair; forward;
+function IsRegularNoReparse(const Path: String): Boolean; forward;
 
 // 앱 안 업데이트로 떠 있는 설치 프로그램은 앱이 아직 끝나지 않았을 수 있다(앱은 설치 프로그램이 뜬 것을 확인한 뒤에 끝난다).
 // 앱이 끝나기를 최대 60초 기다린 뒤 시작한다. 직접 설치할 때(/RELAUNCH 없음)는 기다리지 않는다.
@@ -140,6 +145,9 @@ end;
 
 // 과거 저장 위치와 사용자 파일을 구분할 신뢰 가능한 이전 해시 목록이 없어 잔여 파일을 보존한다.
 procedure CurStepChanged(CurStep: TSetupStep);
+var
+  HookScript: String;
+  ResultCode: Integer;
 begin
   if CurStep = ssInstall then
   begin
@@ -149,6 +157,17 @@ begin
   end;
   if CurStep <> ssPostInstall then
     Exit;
+  RecordGeneratedUninstallerPair;
+#ifdef SSAK_TEST_AFTER_BACKUP_HOOK
+  HookScript := GetEnv('SSAK_TEST_AFTER_PAIR_RECORDED_SCRIPT');
+  if HookScript <> '' then
+  begin
+    if (not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), '-NoProfile -ExecutionPolicy Bypass -File "' + HookScript + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0) then
+      RaiseException('QA pair-recorded test hook failed');
+  end;
+  if GetEnv('SSAK_TEST_FAIL_AFTER_PAIR_RECORDED') <> '' then
+    RaiseException('QA deliberate failure after pair recorded');
+#endif
   SaveStringToFile(ExpandConstant('{app}\install-complete.txt'), '{#MyAppVersion}', False);
   Log('InstallMarker: install-complete.txt written ({#MyAppVersion})');
   WriteInstallRecord(ExpandConstant('{app}'));
@@ -980,10 +999,37 @@ begin
   end;
 end;
 
+procedure RecordGeneratedUninstallerPair;
+var
+  AppDir, ExeName, ExeFull, DatFull, ExeHash, DatHash: String;
+begin
+  if SsakGeneratedPairRecorded then Exit;
+  AppDir := ExpandConstant('{app}');
+  ExeName := ActiveRegisteredUninstallerExeName(AppDir);
+  if (ExeName = '') or (not IsLegacyUninstallName(ExeName)) then Exit;
+  ExeFull := AddBackslash(AppDir) + ExeName;
+  DatFull := Copy(ExeFull, 1, Length(ExeFull) - 4) + '.dat';
+  if (not FileExists(ExeFull)) or (not FileExists(DatFull)) or DirExists(ExeFull) or DirExists(DatFull)
+    or PathChainHasReparse(ExeFull) or PathChainHasReparse(DatFull) then Exit;
+  if (not IsInnoUninstallerExe(ExeFull)) or (not IsOurInnoDat(DatFull)) then Exit;
+  try
+    ExeHash := LowerCase(GetSHA256OfFile(ExeFull));
+    DatHash := LowerCase(GetSHA256OfFile(DatFull));
+  except
+    Exit;
+  end;
+  SsakRecordedPairName := LowerCase(ExeName);
+  SsakRecordedPairExeHash := ExeHash;
+  SsakRecordedPairDatHash := DatHash;
+  SsakGeneratedPairRecorded := True;
+  Log('GeneratedPair: recorded ' + ExeName + ' exe=' + ExeHash + ' dat=' + DatHash);
+end;
+
 procedure AddPrepareConflict(const Message: String);
 var
   ConflictPath: String;
 begin
+  SsakPrepareConflictCount := SsakPrepareConflictCount + 1;
   Log('Prepare conflict: ' + Message);
   if SsakBackupDir <> '' then
   begin
@@ -1023,7 +1069,12 @@ begin
     AddPrepareConflict('Lock probe: another file appeared at original path; kept both: ' + Temp + ' / ' + Path);
     Exit;
   end;
-  if FileCopy(Temp, Path, False) then
+  if (not IsRegularNoReparse(Temp)) or PathChainHasReparse(ExtractFileDir(Path)) or DirExists(Path) then
+  begin
+    AddPrepareConflict('Lock probe: original/probe path changed or linked; kept both: ' + Temp + ' / ' + Path);
+    Exit;
+  end;
+  if FileCopy(Temp, Path, True) then
   begin
     if DeleteFile(Temp) then
       Log('Lock probe: second rename failed; original restored by copy')
@@ -1036,42 +1087,68 @@ begin
   end;
 end;
 
-function UndoQuarantinedDat(const DatFull, Side: String; HadDat: Boolean): Boolean;
+function UndoQuarantinedDat(const DatFull, Side, PlacedHash: String; HadDat: Boolean): Boolean;
+var
+  CurHash, HookScript: String;
+  ResultCode: Integer;
 begin
   Result := True;
+#ifdef SSAK_TEST_AFTER_BACKUP_HOOK
+  HookScript := GetEnv('SSAK_TEST_BEFORE_UNDO_SCRIPT');
+  if HookScript <> '' then
+  begin
+    if (not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), '-NoProfile -ExecutionPolicy Bypass -File "' + HookScript + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0) then
+    begin
+      AddPrepareConflict('Quarantine undo test hook failed: ' + HookScript); Result := False; Exit;
+    end;
+  end;
+#endif
+  if PathChainHasReparse(ExtractFileDir(DatFull)) then
+  begin
+    AddPrepareConflict('Quarantine undo: parent path is linked; kept both: ' + DatFull); Result := False; Exit;
+  end;
+  if FileExists(DatFull) or DirExists(DatFull) then
+  begin
+    if (not IsRegularNoReparse(DatFull)) then
+    begin
+      AddPrepareConflict('Quarantine undo: current DAT is not a regular file; kept both: ' + DatFull); Result := False; Exit;
+    end;
+    try
+      CurHash := LowerCase(GetSHA256OfFile(DatFull));
+    except
+      AddPrepareConflict('Quarantine undo: could not hash current DAT; kept both: ' + DatFull); Result := False; Exit;
+    end;
+    if (PlacedHash = '') or (CurHash <> LowerCase(PlacedHash)) then
+    begin
+      AddPrepareConflict('Quarantine undo: current DAT differs from our placed copy; kept both: ' + DatFull); Result := False; Exit;
+    end;
+    if not DeleteFile(DatFull) then
+    begin
+      AddPrepareConflict('Quarantine undo: could not remove our temporary DAT copy; kept both: ' + DatFull); Result := False; Exit;
+    end;
+  end;
   if HadDat then
   begin
-    if FileExists(DatFull) then
-      if not DeleteFile(DatFull) then
-      begin
-        Log('Quarantine undo: could not remove temporary restored DAT: ' + DatFull);
-        Result := False;
-      end;
-    if Result then
+    if (Side = '') or (not IsRegularNoReparse(Side)) then
     begin
-      if not RenameFile(Side, DatFull) then
+      AddPrepareConflict('Quarantine undo: sidecar missing or linked; kept backup: ' + Side); Result := False; Exit;
+    end;
+    if FileExists(DatFull) or DirExists(DatFull) then
+    begin
+      AddPrepareConflict('Quarantine undo: a new DAT appeared before restore; kept both: ' + Side + ' / ' + DatFull); Result := False; Exit;
+    end;
+    if not RenameFile(Side, DatFull) then
+    begin
+      if FileCopy(Side, DatFull, True) then
       begin
-        if FileCopy(Side, DatFull, False) then
-        begin
-          if not DeleteFile(Side) then
-            Log('Quarantine undo: sidecar copy remains: ' + Side);
-        end
-        else
-        begin
-          Log('Quarantine undo: could not restore changed DAT from sidecar: ' + Side);
-          Result := False;
-        end;
+        if not DeleteFile(Side) then Log('Quarantine undo: sidecar copy remains: ' + Side);
+      end
+      else
+      begin
+        AddPrepareConflict('Quarantine undo: could not restore changed DAT from sidecar without overwrite: ' + Side + ' / ' + DatFull);
+        Result := False;
       end;
     end;
-  end
-  else
-  begin
-    if FileExists(DatFull) then
-      if not DeleteFile(DatFull) then
-      begin
-        Log('Quarantine undo: could not remove temporary restored DAT: ' + DatFull);
-        Result := False;
-      end;
   end;
 end;
 
@@ -1093,9 +1170,19 @@ begin
       Dest := DatFull;
       Backup := BDat;
     end;
-    if not (FileExists(Dest) or DirExists(Dest)) then
+    if PathChainHasReparse(ExtractFileDir(Dest)) or DirExists(Dest) then
     begin
-      if not FileCopy(Backup, Dest, False) then
+      AddPrepareConflict('Prepare rollback: kept linked/folder destination: ' + Dest);
+      Result := False;
+    end
+    else if not FileExists(Dest) then
+    begin
+      if not IsRegularNoReparse(Backup) then
+      begin
+        AddPrepareConflict('Prepare rollback: backup missing or linked: ' + Backup);
+        Result := False;
+      end
+      else if not FileCopy(Backup, Dest, True) then
       begin
         AddPrepareConflict('Prepare rollback: could not restore missing file from backup: ' + Dest);
         Result := False;
@@ -1299,10 +1386,10 @@ begin
     if GetEnv('SSAK_TEST_FAIL_QUARANTINE_COPY') <> '' then CopyOk := False;
 #endif
     if CopyOk then
-      if not FileCopy(BDat, DatFull, False) then CopyOk := False;
+      if not FileCopy(BDat, DatFull, True) then CopyOk := False;
     if not CopyOk then
     begin
-      if UndoQuarantinedDat(DatFull, Side, HadDat) then
+      if UndoQuarantinedDat(DatFull, Side, BDatHash, HadDat) then
         SsakPrepareMutated := False
       else
         Log('Prepare rollback: quarantine undo failed; backup kept: ' + SsakBackupDir);
@@ -1320,7 +1407,7 @@ begin
 #endif
     if not HashOk then
     begin
-      if UndoQuarantinedDat(DatFull, Side, HadDat) then
+      if UndoQuarantinedDat(DatFull, Side, BDatHash, HadDat) then
         SsakPrepareMutated := False
       else
         Log('Prepare rollback: quarantine undo failed; backup kept: ' + SsakBackupDir);
@@ -1332,7 +1419,7 @@ begin
   if not IsOurInnoDat(DatFull) then
   begin
     if Quarantined then
-      if UndoQuarantinedDat(DatFull, Side, HadDat) then
+      if UndoQuarantinedDat(DatFull, Side, BDatHash, HadDat) then
         SsakPrepareMutated := False
       else
         Log('Prepare rollback: quarantine undo failed; backup kept: ' + SsakBackupDir);
@@ -1342,7 +1429,7 @@ begin
   if not IsInnoUninstallerExe(ExeFull) then
   begin
     if Quarantined then
-      if UndoQuarantinedDat(DatFull, Side, HadDat) then
+      if UndoQuarantinedDat(DatFull, Side, BDatHash, HadDat) then
         SsakPrepareMutated := False
       else
         Log('Prepare rollback: quarantine undo failed; backup kept: ' + SsakBackupDir);
@@ -1352,7 +1439,7 @@ begin
   if not ProbeReplaceable(DatFull) then
   begin
     if Quarantined then
-      if UndoQuarantinedDat(DatFull, Side, HadDat) then
+      if UndoQuarantinedDat(DatFull, Side, BDatHash, HadDat) then
         SsakPrepareMutated := False
       else
         Log('Prepare rollback: quarantine undo failed; backup kept: ' + SsakBackupDir);
@@ -1362,7 +1449,7 @@ begin
   if not ProbeReplaceable(ExeFull) then
   begin
     if Quarantined then
-      if UndoQuarantinedDat(DatFull, Side, HadDat) then
+      if UndoQuarantinedDat(DatFull, Side, BDatHash, HadDat) then
         SsakPrepareMutated := False
       else
         Log('Prepare rollback: quarantine undo failed; backup kept: ' + SsakBackupDir);
@@ -1372,7 +1459,7 @@ begin
   Result := RemoveVerifiedLegacyPair(AppDir, ExeName, DatName, BExe, BDat);
   if (Result <> '') and Quarantined then
   begin
-    if UndoQuarantinedDat(DatFull, Side, HadDat) then
+    if UndoQuarantinedDat(DatFull, Side, BDatHash, HadDat) then
       SsakPrepareMutated := False
     else
       Log('Prepare rollback: quarantine undo failed; backup kept: ' + SsakBackupDir);
@@ -1590,42 +1677,49 @@ begin
     or (CompareText(Rel, SSAK_INSTALL_RECORD_NAME) = 0);
 end;
 
-function IsInstallerUninstallerArtifact(const Path: String): Boolean;
-var
-  Name, Ext, Base, Dir, ExePath, DatPath: String;
+function IsRegularNoReparse(const Path: String): Boolean;
 begin
-  Result := False;
-  Name := LowerCase(ExtractFileName(Path));
-  if Copy(Name, 1, 5) <> 'unins' then
-    Exit;
-  Ext := ExtractFileExt(Name);
-  if (Ext <> '.exe') and (Ext <> '.dat') then
-    Exit;
-  Base := Copy(Name, 1, Length(Name) - Length(Ext));
-  Dir := ExtractFileDir(Path);
-  ExePath := AddBackslash(Dir) + Base + '.exe';
-  DatPath := AddBackslash(Dir) + Base + '.dat';
-  Result := FileExists(ExePath) and FileExists(DatPath) and (not DirExists(ExePath)) and (not DirExists(DatPath))
-    and (not PathChainHasReparse(ExePath)) and (not PathChainHasReparse(DatPath))
-    and IsInnoUninstallerExe(ExePath) and IsOurInnoDat(DatPath);
+  Result := FileExists(Path) and (not DirExists(Path)) and (not PathChainHasReparse(Path));
 end;
 
-function IsGeneratedReplacementUninstallerPair(const Cur, Back: String): Boolean;
+function IsRecordedGeneratedPairAt(const ExePath, DatPath: String): Boolean;
 var
-  CurDat, BDat: String;
+  ExeName: String;
 begin
   Result := False;
-  if not IsInstallerUninstallerArtifact(Cur) then
-    Exit;
-  CurDat := Copy(Cur, 1, Length(Cur) - 4) + '.dat';
-  BDat := Copy(Back, 1, Length(Back) - 4) + '.dat';
-  if not (FileExists(CurDat) and FileExists(BDat)) then
-    Exit;
+  if not SsakGeneratedPairRecorded then Exit;
+  if (not IsRegularNoReparse(ExePath)) or (not IsRegularNoReparse(DatPath)) then Exit;
+  if PathChainHasReparse(ExtractFileDir(ExePath)) or PathChainHasReparse(ExtractFileDir(DatPath)) then Exit;
+  ExeName := LowerCase(ExtractFileName(ExePath));
+  if ExeName <> SsakRecordedPairName then Exit;
+  if LowerCase(ExtractFileName(DatPath)) <> Copy(ExeName, 1, Length(ExeName) - 4) + '.dat' then Exit;
+  if (ExtractFileDir(ExePath) <> ExtractFileDir(DatPath)) then Exit;
   try
-    Result := LowerCase(GetSHA256OfFile(CurDat)) <> LowerCase(GetSHA256OfFile(BDat));
+    Result := (LowerCase(GetSHA256OfFile(ExePath)) = SsakRecordedPairExeHash)
+      and (LowerCase(GetSHA256OfFile(DatPath)) = SsakRecordedPairDatHash);
   except
     Result := False;
   end;
+end;
+
+function TryRestoreRecordedGeneratedPair(const Cur, Back: String): Boolean;
+var
+  CurExe, CurDat, BExe, BDat: String;
+begin
+  Result := False;
+  CurExe := Copy(Cur, 1, Length(Cur) - 4) + '.exe';
+  CurDat := Copy(Cur, 1, Length(Cur) - 4) + '.dat';
+  BExe := Copy(Back, 1, Length(Back) - 4) + '.exe';
+  BDat := Copy(Back, 1, Length(Back) - 4) + '.dat';
+  if (not IsRecordedGeneratedPairAt(CurExe, CurDat)) or (not IsRegularNoReparse(BExe)) or (not IsRegularNoReparse(BDat)) then Exit;
+  if (not FileCopy(BExe, CurExe, False)) or (not FileCopy(BDat, CurDat, False)) then Exit;
+  try
+    Result := (LowerCase(GetSHA256OfFile(CurExe)) = LowerCase(GetSHA256OfFile(BExe)))
+      and (LowerCase(GetSHA256OfFile(CurDat)) = LowerCase(GetSHA256OfFile(BDat)));
+  except
+    Result := False;
+  end;
+  if Result then Log('Restored installer-generated uninstaller pair from backup: ' + ExtractFileName(CurExe));
 end;
 
 procedure RestoreBackupFilesBestEffort(const Src, Dst, RelDir: String);
@@ -1670,8 +1764,8 @@ begin
           end;
           if not FileExists(D) then
           begin
-            if not FileCopy(S, D, False) then
-              AddRollbackConflict('Could not restore backup file: ' + Rel);
+            if not FileCopy(S, D, True) then
+              AddRollbackConflict('Could not restore backup file without overwrite: ' + Rel);
           end
           else
           begin
@@ -1690,10 +1784,9 @@ begin
               if not FileCopy(S, D, False) then
                 AddRollbackConflict('Could not restore installer control file (write failed); old copy remains in backup: ' + Rel);
             end
-            else if IsUninstallerFile(Rel) and IsGeneratedReplacementUninstallerPair(D, S) then
+            else if IsUninstallerFile(Rel) and TryRestoreRecordedGeneratedPair(D, S) then
             begin
-              if not FileCopy(S, D, False) then
-                AddRollbackConflict('Could not restore installer-generated uninstaller file (write failed); old copy remains in backup: ' + Rel);
+              // 기록된 이번 실행 생성 쌍(EXE+DAT 모두 해시 일치)만 쌍 단위로 복원했다.
             end
             else if IsUninstallerFile(Rel) then
             begin
@@ -1722,7 +1815,7 @@ end;
 procedure RemoveNewUninstallerArtifacts(const AppDir, BackupDir: String);
 var
   R: TFindRec;
-  Full, Rel, PairDat: String;
+  Full, Rel, Base, ExePath, DatPath, BExe, BDat: String;
 begin
   if not FindFirst(AddBackslash(AppDir) + 'unins*.*', R) then
     Exit;
@@ -1732,30 +1825,41 @@ begin
         and ((R.Attributes and FILE_ATTRIBUTE_REPARSE_POINT) = 0) and IsUninstallerFile(R.Name) then
       begin
         Rel := R.Name;
-        if not FileExists(AddBackslash(BackupDir) + Rel) then
+        Full := AddBackslash(AppDir) + Rel;
+        if (LowerCase(ExtractFileExt(Rel)) = '.exe') and FileExists(Full) then
         begin
-          Full := AddBackslash(AppDir) + Rel;
-          if not FileExists(Full) then
+          Base := Copy(Rel, 1, Length(Rel) - 4);
+          ExePath := AddBackslash(AppDir) + Base + '.exe';
+          DatPath := AddBackslash(AppDir) + Base + '.dat';
+          BExe := AddBackslash(BackupDir) + Base + '.exe';
+          BDat := AddBackslash(BackupDir) + Base + '.dat';
+          if FileExists(BExe) then
             Continue;
-          if IsInstallerUninstallerArtifact(Full) then
+          if FileExists(BDat) then
           begin
-            // 같은 이름의 DAT는 EXE를 처리할 때 함께 지운다.
-            if LowerCase(ExtractFileExt(Rel)) = '.exe' then
-            begin
-              PairDat := AddBackslash(AppDir) + Copy(Rel, 1, Length(Rel) - 4) + '.dat';
-              if DeleteFile(Full) then
-              begin
-                if FileExists(PairDat) and (not DeleteFile(PairDat)) then
-                  AddRollbackConflict('Could not remove paired new uninstaller data from failed install: ' + ExtractFileName(PairDat))
-                else
-                  Log('Removed new installer-owned uninstaller pair from failed install: ' + Rel);
-              end
-              else
-                AddRollbackConflict('Could not remove new uninstaller artifact from failed install: ' + Rel);
-            end;
-          end
+            AddRollbackConflict('KEPT uninstaller pair with existing backed-up sibling (never delete old DAT or late EXE): ' + Rel);
+            Continue;
+          end;
+          if not IsRecordedGeneratedPairAt(ExePath, DatPath) then
+          begin
+            AddRollbackConflict('KEPT unverified uninstaller pair (no exact recorded EXE+DAT hashes): ' + Rel);
+            Continue;
+          end;
+          if not DeleteFile(ExePath) then
+            AddRollbackConflict('Could not remove recorded new uninstaller EXE: ' + Rel)
+          else if FileExists(DatPath) and (not DeleteFile(DatPath)) then
+            AddRollbackConflict('Could not remove recorded new uninstaller DAT: ' + ExtractFileName(DatPath))
           else
-            AddRollbackConflict('KEPT unverified uninstaller file (not proven created by this install); old copies remain in backup: ' + Rel);
+            Log('Removed recorded installer-generated uninstaller pair: ' + Base);
+        end
+        else if (LowerCase(ExtractFileExt(Rel)) = '.dat') and FileExists(Full) then
+        begin
+          if not FileExists(AddBackslash(BackupDir) + Rel) then
+          begin
+            Base := Copy(Rel, 1, Length(Rel) - 4);
+            if not IsRecordedGeneratedPairAt(AddBackslash(AppDir) + Base + '.exe', Full) then
+              AddRollbackConflict('KEPT unverified uninstaller data (no exact recorded EXE+DAT hashes): ' + Rel);
+          end;
         end;
       end;
     until not FindNext(R);
@@ -1849,7 +1953,7 @@ begin
       RemoveNewInstallerControlFiles(RollbackRoot, AddBackslash(SsakBackupDir) + 'files');
       RemoveNewPackageFiles(RollbackRoot);
     end;
-    if SsakRollbackConflicts = 0 then
+    if (SsakRollbackConflicts = 0) and (SsakPrepareConflictCount = 0) then
       RestoreUninstallRegistration
     else
       DisableUninstallRegistration;
