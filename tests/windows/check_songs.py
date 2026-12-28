@@ -197,6 +197,21 @@ def main():
         for name in ("봄날의 노래.mp3", "A$AP $테스트$ 노래.mp3", "100$ 노래.mp3", "$_^_$ 노래.mp3"):
             check_title(analyze, name, folder)
 
+        from PIL import Image
+        for minutes in (4, 60):
+            png = os.path.join(folder, "long.png")
+            chords = ("Cmaj7", "G#maj7", "A#m7", "F7")
+            segments = [(chords[i % 4], i * 2.0, i * 2.0 + 2) for i in range(minutes * 30)]
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    ok, names = drawn_names(analyze, segments, minutes * 60.0, "긴 곡.mp3", png, "C Minor")
+                Image.MAX_IMAGE_PIXELS = None
+                with Image.open(png) as image:
+                    say(f"{minutes}분 곡 이미지", bool(ok) and len(names) == len(segments),
+                        f"{image.width}x{image.height}px, 이름이 적힌 코드 {len(names)}/{len(segments)}")
+            except Exception as error:
+                say(f"{minutes}분 곡 이미지", False, f"{type(error).__name__}: {str(error)[:150]}")
+
     for mode in ("7th 켬", "7th 끔"):
         rows = [r for r in table if r[1] == mode]
         done = [r for r in rows if r[2]]
