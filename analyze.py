@@ -44,6 +44,8 @@ SUPPORTED_EXTS = (".mp3", ".wav", ".flac", ".ogg")
 # 고차 하모닉이 크로마에 추가되지 않아 오히려 잡음이 줄 수 있다.
 # 네이티브 44.1/48kHz 대비 STFT·CQT·HPSS 비용이 절반으로 준다.
 ANALYSIS_SAMPLE_RATE = 22050
+# CQT 크로마의 가장 높은 음(약 4.2kHz)이 담기는 최저 샘플레이트. 8kHz 전화 녹음은 이보다 낮아 올려서 분석한다.
+MIN_CHROMA_SAMPLE_RATE = 11025
 
 # ---------------------------------------------------------------------------
 # numba 캐시 — 쓸 수 있을 때만 쓴다
@@ -806,7 +808,7 @@ def analyze(input_path: str, output_path: str = None, use_sevenths: bool = False
 
     y = mixdown_mono(y, sr)
     y_native, sr_native = y, sr
-    if sr > ANALYSIS_SAMPLE_RATE:
+    if sr > ANALYSIS_SAMPLE_RATE or sr < MIN_CHROMA_SAMPLE_RATE:
         y = librosa.resample(y, orig_sr=sr, target_sr=ANALYSIS_SAMPLE_RATE)
         sr = ANALYSIS_SAMPLE_RATE
 
