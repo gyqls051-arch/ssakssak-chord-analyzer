@@ -49,7 +49,9 @@ def respell_chord(chord: str, key: str) -> str:
 
 
 def confidence_label(confidence: float) -> str:
-    """조성 확신도를 말로. 점수는 완벽한 입력도 0.57쯤이고 조성이 없는 소리도 0.48쯤이라 백분율이 아니다."""
+    """조성 확신도를 말로. 점수는 완벽한 입력도 0.57쯤이고 조성이 없는 소리도 0.48쯤이라 백분율이 아니다.
+    저장된 글에는 소수 둘째 자리까지만 있으므로 카드와 말이 같도록 그 자리에서 맞춘다."""
+    confidence = round(confidence, 2)
     return "높음" if confidence >= 0.53 else "보통" if confidence >= 0.5 else "낮음"
 
 

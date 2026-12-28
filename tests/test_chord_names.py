@@ -43,6 +43,9 @@ class ChordNamesTest(unittest.TestCase):
         self.assertEqual(label(analyze.KS_MAJOR_PROFILE), "높음")
         self.assertEqual(label(analyze.np.ones(12)), "낮음")
         self.assertEqual(chord_names.confidence_label(0.51), "보통")
+        for confidence in (0.526, 0.524, 0.496, 0.494):  # 저장된 글(소수 둘째 자리)과 카드(원래 값)가 같은 말이어야 한다
+            text = chord_names.respell_report([f"추정 조성: C Major  (confidence: {confidence:.2f})"], "C Major")[0]
+            self.assertIn(f"(확신도: {chord_names.confidence_label(confidence)})", text)
 
     def test_saved_report_changes_only_key_and_chord_lines(self):
         lines = ["파일: C:/A# Major/[0:00-0:02] A#", "추정 조성: A# Major 또는 G Minor  (confidence: 0.53)",
