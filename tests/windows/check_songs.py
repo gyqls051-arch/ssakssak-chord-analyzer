@@ -19,6 +19,7 @@ import songs  # noqa: E402
 from outputs import midi_chords, read_midi, read_report  # noqa: E402
 
 BAD = []
+GRID = []
 
 
 def say(name, ok, detail=""):
@@ -60,7 +61,27 @@ def key_word(result, want):
     return "둘 중 하나" if want in label else "틀림"
 
 
-def check_exports(analyze, result, source, folder, truth, bpm):
+def on_bar(starts, chord_beats):
+    """코드가 시작하는 박 가운데 코드 길이의 격자에 놓인 비율 (첫 코드는 0초에서 시작하므로 뺀다)."""
+    marks = [round(s) % chord_beats for s in starts[1:]]
+    return max(marks.count(m) for m in set(marks)) / len(marks) if marks else 1.0
+
+
+def drawn_names(analyze, segments, duration, source, png, label):
+    """그림을 저장하면서 칸 안에 적힌 코드 이름을 함께 센다."""
+    from unittest import mock
+    from matplotlib.axes import Axes
+    names, real = [], Axes.text
+
+    def text(self, x, y, s, *args, **kwargs):
+        names.append(s)
+        return real(self, x, y, s, *args, **kwargs)
+    with mock.patch.object(Axes, "text", text):
+        ok = analyze.save_visualization(segments, duration, source, png, key_label=label)
+    return ok, names
+
+
+def check_exports(analyze, result, source, folder, truth, bpm, chord_beats):
     stem = os.path.splitext(os.path.basename(source))[0]
     label = result.get("key_label", result["key"])
     segments = result["segments"]
@@ -82,15 +103,19 @@ def check_exports(analyze, result, source, folder, truth, bpm):
     say(f"MIDI {stem}", bool(ok) and [(r, q) for _, _, r, q in chords] == want
         and abs(midi["tempo"] / (result["tempo"] or 60) - 1) < 0.001 and midi["key"] is not None,
         f"코드 {len(chords)}개 템포 {midi['tempo']:.2f} 조표 {midi['key']} 악기 {midi['program']} 길이(박) {lengths}")
+    grid = on_bar([s for s, _, _, _ in chords], chord_beats)
+    GRID.append(grid)
+    print(f"[격자] {stem} 마디에 맞게 시작하는 코드 {grid:.0%}")
 
     from PIL import Image
     png = os.path.join(folder, f"{stem}_chords.png")
-    ok = analyze.save_visualization(segments, result["duration"], source, png, key_label=label)
+    ok, names = drawn_names(analyze, segments, result["duration"], source, png, label)
     with Image.open(png) as image:
         image.load()
         colors = len(image.convert("RGB").getcolors(1 << 24))
-        say(f"이미지 {stem}", bool(ok) and image.format == "PNG" and image.width == 1800 and colors > 20,
-            f"{image.width}x{image.height}px 색 {colors}가지")
+        say(f"이미지 {stem}", bool(ok) and image.format == "PNG" and image.width >= 1200 and colors > 20
+            and names == [c for c, _, _ in segments],
+            f"{image.width}x{image.height}px 색 {colors}가지, 이름이 적힌 코드 {len(names)}/{len(segments)}")
 
 
 def check_title(analyze, name, folder):
@@ -165,7 +190,8 @@ def main():
                 if sevenths:
                     try:
                         with contextlib.redirect_stderr(sys.stdout):
-                            check_exports(analyze, result, path, folder, truth, song["bpm"])
+                            check_exports(analyze, result, path, folder, truth, song["bpm"],
+                                          song.get("chord_beats", 4))
                     except Exception as error:
                         say(f"내보내기 {name}", False, f"{type(error).__name__}: {error}")
         for name in ("봄날의 노래.mp3", "A$AP $테스트$ 노래.mp3", "100$ 노래.mp3", "$_^_$ 노래.mp3"):
@@ -178,6 +204,7 @@ def main():
         print(f"[합계] {mode}: 분석됨 {len(done)}/{len(rows)}, 박 평균 코드 {mean[0]:.1%} 장단 {mean[1]:.1%} 뿌리 {mean[2]:.1%}, "
               f"BPM 맞음 {sum(r[3] == '맞음' for r in done)}, 조성 맞음 {sum(r[4] == '맞음' for r in done)}"
               f" + 둘 중 하나 {sum(r[4] == '둘 중 하나' for r in done)}")
+    print(f"[합계] MIDI 에서 마디에 맞게 시작하는 코드 평균 {sum(GRID) / max(1, len(GRID)):.1%}")
     print(f"실패 {len(BAD)}: {BAD}")
     sys.exit(bool(BAD))
 

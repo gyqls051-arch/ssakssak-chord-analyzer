@@ -123,4 +123,7 @@ def write(path, y, rate=SR):
         g = gcd(rate, SR)
         y = scipy.signal.resample_poly(y.mean(axis=0), rate // g, SR // g)[None]
         y = y / np.abs(y).max() * 0.85
-    soundfile.write(path, y.T.astype(np.float32), rate)
+    # 긴 ogg 를 한 번에 쓰면 libsndfile 이 Windows 에서 스택이 넘쳐 꺼지므로 나눠 쓴다
+    with soundfile.SoundFile(path, "w", rate, len(y)) as f:
+        for i in range(0, y.shape[1], 8192):
+            f.write(y[:, i:i + 8192].T.astype(np.float32))
