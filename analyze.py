@@ -981,7 +981,15 @@ def save_midi(segments, midi_path: str, tempo_bpm: float = 0, key: str = ""):
     offset = 0.0
     if quantize:
         changes = np.array([t0 for _chord, t0, _t1 in segments[1:]]) * beats_per_sec
-        offset = float(np.angle(np.exp(2j * np.pi * changes).sum())) / (2 * np.pi)
+        shared = float(np.angle(np.exp(2j * np.pi * changes).sum())) / (2 * np.pi)
+
+        def on_bar(offset):  # 마디(3박 또는 4박) 간격에 맞는 코드 변화의 수
+            beats = np.rint(changes - offset).astype(int)
+            return max(np.bincount(beats % bar).max(initial=0) for bar in (3, 4))
+
+        # 느린 곡은 코드를 반 박 단위로 읽어 반 박 일찍·늦게 잡힌 코드가 섞인다. 마디에 더 잘 맞는 쪽으로 함께 올리거나 내린다
+        offset = max((shared, shared - 0.25, shared + 0.25), key=on_bar)
+        offset = (offset + 0.5) % 1 - 0.5
 
     written = 0
     for chord, t0, t1 in segments:
