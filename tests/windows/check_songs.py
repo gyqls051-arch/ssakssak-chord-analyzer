@@ -78,7 +78,8 @@ def drawn_names(analyze, segments, duration, source, png, label):
         return real(self, x, y, s, *args, **kwargs)
     with mock.patch.object(Axes, "text", text):
         ok = analyze.save_visualization(segments, duration, source, png, key_label=label)
-    return ok, names
+    # 두 줄에 걸친 코드는 이름이 줄마다 한 번씩 나오므로 하나로 센다
+    return ok, [n for i, n in enumerate(names) if i == 0 or n != names[i - 1]]
 
 
 def check_exports(analyze, result, source, folder, truth, bpm, chord_beats):
@@ -194,7 +195,7 @@ def main():
                                           song.get("chord_beats", 4))
                     except Exception as error:
                         say(f"내보내기 {name}", False, f"{type(error).__name__}: {error}")
-        for name in ("봄날의 노래.mp3", "A$AP $테스트$ 노래.mp3", "100$ 노래.mp3", "$_^_$ 노래.mp3"):
+        for name in ("봄날의 노래.mp3", "A$AP $테스트$ 노래.mp3", "A$AP 노래 $5.mp3", "$_^_$ 노래.mp3"):
             check_title(analyze, name, folder)
 
         from PIL import Image
