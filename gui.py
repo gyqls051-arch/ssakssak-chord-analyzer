@@ -1500,7 +1500,7 @@ class App:
                                          width=26, height=MAX_RECENT_ANALYSES)
         self.recent_combo.pack(side="left")
         self.recent_combo.bind("<<ComboboxSelected>>", self._on_recent_selected)
-        self.clear_recent_btn = self._button(recent_row, "비우기", self.clear_recent_analyses, "Band.Bare.TButton",
+        self.clear_recent_btn = self._button(recent_row, "비우기", self.confirm_clear_recent, "Band.Bare.TButton",
                                              "bin", state="disabled")
         self.clear_recent_btn.pack(side="left")
 
@@ -2077,6 +2077,13 @@ class App:
         completed = token["done"].wait(wait_seconds)
         note = (self._apply_recent_save_result(generation, token) if completed else "") or ""
         return token, completed, note
+
+    def confirm_clear_recent(self):
+        if self.busy or not self._recent:
+            return
+        self.dialog("최근 분석 비우기", f"최근 분석 {len(self._recent)}개를 비울까요?",
+                    "비운 목록은 되돌릴 수 없고, 다시 보려면 곡을 새로 분석해야 합니다. 음원과 저장한 파일은 그대로 있습니다.",
+                    [("그대로 두기", None), ("비우기", self.clear_recent_analyses)])
 
     def clear_recent_analyses(self):
         if self.busy:
