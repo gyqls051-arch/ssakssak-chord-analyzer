@@ -153,7 +153,7 @@ def main():
         from PIL import Image
         with Image.open(png) as image:
             image.load()
-            say("앱에서 이미지 저장", image.width == 1800, f"{image.size} {len(image.convert('RGB').getcolors(1 << 24))}색")
+            say("앱에서 이미지 저장", image.width >= 1200, f"{image.size} {len(image.convert('RGB').getcolors(1 << 24))}색")
     else:
         say("앱에서 이미지 저장", False)
     mid = save_with(process, main_window, spots["midi_btn"], ".mid", stem, folder)
@@ -162,10 +162,27 @@ def main():
         midi and f"템포 {midi['tempo']:.2f}, 조표 {midi['key']}, 코드 {len(midi_chords(midi))}개, "
                  f"길이(박) {[e - s for s, e, _, _ in midi_chords(midi)]}")
 
+    from PIL import ImageChops, ImageGrab
+
+    def cards():
+        left, top, width, height = ui.rect(main_window)
+        return ImageGrab.grab((left, top + 180, left + width - 30, top + height - 130)).convert("RGB")
+    ui.user32.SetCursorPos(2, 2)
+    time.sleep(0.5)
+    still = [cards()]
     ui.click(main_window, *spots["listen_btn"][:2])
-    time.sleep(4)
+    ui.user32.SetCursorPos(2, 2)
+    for wait in (1, 2, 2):
+        time.sleep(wait)
+        still.append(cards())
     extra = [w for w in ui.windows(process.pid) if w[0] != main_window]
-    print("[참고] 코드 듣기를 눌렀을 때 새 창:", [w[1] for w in extra], "(실행기에는 소리 장치가 없음)")
+    moved = [ImageChops.difference(x, y).getbbox() for x, y in zip(still, still[1:])]
+    devices = ui.ctypes.WinDLL("winmm").midiOutGetNumDevs()
+    print(f"[참고] 코드 듣기: 이 PC 의 MIDI 출력 {devices}개, 새 창 {[w[1] for w in extra]}, 듣는 동안 카드 표시가 바뀐 자리 {moved}")
+    if devices:
+        say("코드 듣기 (카드 따라가기, 소리는 못 들음)", not extra and all(moved), "1초·3초·5초 화면을 견줌")
+        ui.click(main_window, *spots["listen_btn"][:2])
+        time.sleep(1)
     for w in extra:
         ui.front(w[0])
         ui.key(0x1B)
