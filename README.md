@@ -134,6 +134,7 @@ $ErrorActionPreference='Stop'; $m='ssakssak-mouse-macro'; $c='ssakssak-chord-ana
 | 파일 | 역할 |
 |---|---|
 | `analyze.py` | 분석 로직 전체 (CLI로도 단독 실행 가능) |
+| `chord_names.py` | 코드·조성 이름 표기 (조성에 맞춘 샵/플랫) |
 | `gui.py` | GUI 껍데기 — 분석은 analyze.py 를 그대로 호출 |
 | `ui_kit.py` | 색, 글꼴, 그림, 공통 부품. 색은 여기 `LIGHT` · `DARK`에서만 바꿈 |
 | `assets/ui`, `fonts` | 화면 그림과 글꼴 (실행 파일에 함께 들어감) |

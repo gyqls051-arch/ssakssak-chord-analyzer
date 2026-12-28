@@ -33,6 +33,7 @@ from tkinter import filedialog, ttk
 from PIL import Image, ImageDraw
 
 import analyze
+import chord_names
 import chord_player
 import report_link
 import ssak_update
@@ -536,11 +537,14 @@ def _sanitize_recent_entry(raw) -> dict | None:
     key = key.strip()[:64]
     key_label = raw.get("key_label") if isinstance(raw.get("key_label"), str) else ""
     key_label = key_label.strip()[:64] or key
+    # 예전 버전이 A# Major처럼 샵으로만 적어 둔 결과도 조성에 맞게 고쳐 보여 준다
+    key, key_label = chord_names.respell_keys(key), chord_names.respell_keys(key_label)
+    segments = [(chord_names.respell_chord(chord, key), t0, t1) for chord, t0, t1 in segments]
     use_sevenths = raw.get("use_sevenths") if isinstance(raw.get("use_sevenths"), bool) else True
     analyzed_at = _finite_float(raw.get("analyzed_at"), 0.0, min_value=0.0)
     raw_lines = raw.get("report_lines")
     if isinstance(raw_lines, list) and raw_lines and all(isinstance(x, str) for x in raw_lines) and len(raw_lines) <= 25000:
-        report_lines = [x[:500] for x in raw_lines]
+        report_lines = chord_names.respell_report([x[:500] for x in raw_lines], key)
     else:
         report_lines = _build_default_report_lines(path, key_label, confidence, tempo, duration, segments)
     return {

@@ -30,6 +30,8 @@ import scipy.ndimage
 import scipy.signal
 import librosa
 
+from chord_names import NOTE_NAMES, key_name, pitch_class, respell_chord, split_root
+
 # Windows 콘솔(cp949 등)에서 한글이 깨지지 않도록 UTF-8로 강제 설정
 for _stream in (sys.stdout, sys.stderr):
     if hasattr(_stream, "reconfigure"):
@@ -132,8 +134,6 @@ def make_numba_cache_optional():
 # 코드 템플릿
 # ---------------------------------------------------------------------------
 
-NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
-
 # quality 접미사 → 인터벌(반음). 트라이어드가 기본, --sevenths 시 7th 3종 추가.
 TRIAD_QUALITIES = {
     "": (0, 4, 7),     # major
@@ -169,14 +169,11 @@ def build_templates(use_sevenths: bool):
 def split_chord_name(chord_name: str):
     """코드 이름을 (루트, 접미사)로 분리. 'C#m' → ('C#', 'm').
 
-    주의: 'C#'가 'C'보다 먼저 매칭되도록 반드시 긴 이름부터 검사한다.
+    플랫 이름도 읽는다. 'Bbm' → ('Bb', 'm').
     """
     if not chord_name or chord_name == NO_CHORD:
         return None, None
-    for name in sorted(NOTE_NAMES, key=len, reverse=True):
-        if chord_name.startswith(name):
-            return name, chord_name[len(name):]
-    return None, None
+    return split_root(chord_name)
 
 
 # ---------------------------------------------------------------------------
@@ -199,8 +196,8 @@ def estimate_key(chroma_mean: np.ndarray):
 
     scores = {}
     for root in range(12):
-        scores[f"{NOTE_NAMES[root]} Major"] = float(np.dot(chroma_norm, np.roll(major, root)))
-        scores[f"{NOTE_NAMES[root]} Minor"] = float(np.dot(chroma_norm, np.roll(minor, root)))
+        scores[key_name(root, "Major")] = float(np.dot(chroma_norm, np.roll(major, root)))
+        scores[key_name(root, "Minor")] = float(np.dot(chroma_norm, np.roll(minor, root)))
 
     best_key = max(scores, key=scores.get)
     sorted_scores = sorted(scores.values(), reverse=True)
@@ -219,14 +216,14 @@ def ambiguous_relative_key(best_key: str, scores: dict) -> str:
     """
     root, quality = best_key.split(" ")
     shift, other = (9, "Minor") if quality == "Major" else (3, "Major")
-    relative = f"{NOTE_NAMES[(NOTE_NAMES.index(root) + shift) % 12]} {other}"
+    relative = key_name(pitch_class(root) + shift, other)
     return relative if scores[best_key] - scores[relative] < RELATIVE_KEY_MAX_GAP else ""
 
 
 def key_signature(key: str):
     """조표를 (개수, 1=샵/-1=플랫, 0=장조/1=단조)로 반환. 나란한조는 조표가 같다."""
     root, quality = key.split(" ")
-    major_root = (NOTE_NAMES.index(root) + (3 if quality == "Minor" else 0)) % 12
+    major_root = (pitch_class(root) + (3 if quality == "Minor" else 0)) % 12
     sharps = major_root * 7 % 12
     count, kind = (sharps, 1) if sharps <= 6 else (12 - sharps, -1)
     return count, kind, int(quality == "Minor")
@@ -639,7 +636,7 @@ def chord_to_roman(chord_name, key_root, is_major_key):
     if root_name is None:
         return None
 
-    degree = (NOTE_NAMES.index(root_name) - NOTE_NAMES.index(key_root)) % 12
+    degree = (pitch_class(root_name) - pitch_class(key_root)) % 12
     table = SCALE_DEGREES_MAJOR if is_major_key else SCALE_DEGREES_MINOR
     roman = ROMAN_MAJOR if is_major_key else ROMAN_MINOR
     return roman[table[degree]] if degree in table else None
@@ -843,7 +840,7 @@ def analyze(input_path: str, output_path: str = None, use_sevenths: bool = False
     key_label = f"{best_key} 또는 {relative_key}" if relative_key else best_key
 
     print("[6/6] 결과 정리 중...")
-    segments = merge_labels_to_segments(labels, boundary_times)
+    segments = merge_labels_to_segments([respell_chord(c, best_key) for c in labels], boundary_times)
 
     # --- 출력 ---
     print()
@@ -931,7 +928,7 @@ def chord_to_midi_notes(chord_name: str):
     intervals = qualities.get(suffix)
     if intervals is None:
         return []
-    root_midi = 12 * (MIDI_BASE_OCTAVE + 1) + NOTE_NAMES.index(root)  # C4 = 60
+    root_midi = 12 * (MIDI_BASE_OCTAVE + 1) + pitch_class(root)  # C4 = 60
     return [root_midi + iv for iv in intervals]
 
 
