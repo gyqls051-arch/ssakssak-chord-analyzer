@@ -13,6 +13,7 @@ import time
 EP_PROGRAM = 4  # General MIDI 4 = Electric Piano 1
 DEFAULT_VOLUME = 70
 MIDI_MAPPER = 0xFFFFFFFF
+MIDI_NOT_READY = 67  # MIDIERR_NOTREADY: 장치가 잠깐 바쁠 뿐이라 계속 재생한다
 DEVICE_ERROR = "이 PC에서 소리를 낼 수 없어요. 미디로 저장해서 들어 보세요"
 CLOSE_ATTEMPTS = 3  # midiOutClose 가 실패하면 음을 끄고 이 횟수만큼 다시 닫는다
 CLOSE_RETRY_SECONDS = 0.02
@@ -85,7 +86,9 @@ class MidiOut:
         if self._handle is None:
             return
         message = (status & 0xFF) | ((data1 & 0x7F) << 8) | ((data2 & 0x7F) << 16)
-        self._winmm.midiOutShortMsg(self._handle, message)
+        # 재생 도중 장치가 빠지면 전송이 오류 번호를 돌려준다. 무시하면 소리 없이 재생 중으로만 보인다
+        if self._winmm.midiOutShortMsg(self._handle, message) not in (0, MIDI_NOT_READY):
+            raise MidiUnavailable(DEVICE_ERROR)
 
     def program_change(self, program: int) -> None:
         self.short_msg(0xC0, program, 0)
