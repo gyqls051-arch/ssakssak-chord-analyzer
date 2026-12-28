@@ -5,6 +5,7 @@ import sys
 import tempfile
 import time
 import unittest
+import warnings
 from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -52,6 +53,14 @@ class AudioEdgeCaseTest(unittest.TestCase):
         for rate in (6000, 8000, 11025, 16000, 22050, 44100, 44099, 192000):
             with self.subTest(rate):
                 self.assertGreater(self.analyzed_rate(rate) / 2, top_note)
+
+    def test_two_equally_common_chord_lengths_give_no_warning(self):
+        noise = np.random.default_rng(0)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")  # 경고 글은 결과의 '글로 보기'에 그대로 섞인다
+            tempo = analyze.choose_tempo(120.0, noise.random(3000), noise.random(3000), 22050 / 512,
+                                         np.array([2.0, 2.0, 4.0, 4.0]))
+        self.assertGreater(tempo, 0)
 
 
 if __name__ == "__main__":

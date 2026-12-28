@@ -426,7 +426,8 @@ def choose_tempo(tempo: float, onset_envelope: np.ndarray, bass_onsets: np.ndarr
     if tempo <= 0 or len(durations) < 4:
         return tempo
     median = np.median(durations)
-    chord_sec = float(durations[np.abs(durations - median) < 0.15].mean())
+    typical = durations[np.abs(durations - median) < 0.15]
+    chord_sec = float(typical.mean()) if len(typical) else np.inf  # 2초·4초 반반처럼 대표 길이가 없으면 후보에서 뺀다
     onset_corr = _autocorrelation(onset_envelope)
     bass_corr = _autocorrelation(bass_onsets)
     weights = np.minimum(durations, 8.0)
