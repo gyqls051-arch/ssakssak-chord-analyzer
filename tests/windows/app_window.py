@@ -97,6 +97,16 @@ def drop(hwnd, paths):
         raise ctypes.WinError(ctypes.get_last_error())
 
 
+def shot(name):
+    """화면을 작은 PNG 로 줄여 기록에 글로 남긴다 (파일을 올리지 않는다)."""
+    import base64
+    import io
+    from PIL import ImageGrab
+    buffer = io.BytesIO()
+    ImageGrab.grab().convert("L").quantize(16).save(buffer, "PNG", optimize=True)
+    print(f"SHOT {name} {base64.b64encode(buffer.getvalue()).decode()}", flush=True)
+
+
 def close(process, seconds=25):
     """창을 닫고 종료 코드를 돌려준다. 안 닫히면 None."""
     main = next((w for w in windows(process.pid) if w[2] == "TkTopLevel"), None)

@@ -108,6 +108,7 @@ jobs:
       - name: Install, start, close, reinstall, uninstall
         run: python tests/windows/check_install.py --setup dist/SsakSsakChordAnalyzer-Setup.exe
       - name: Use the installed app
+        timeout-minutes: 8
         if: ${{ !cancelled() }}
         run: python tests/windows/check_app.py --source .
 
@@ -143,5 +144,6 @@ jobs:
       - name: Install, start, close, reinstall, uninstall
         run: python tests/windows/check_install.py --setup Setup.exe
       - name: Use the installed app
+        timeout-minutes: 8
         if: ${{ !cancelled() }}
         run: python tests/windows/check_app.py --source app

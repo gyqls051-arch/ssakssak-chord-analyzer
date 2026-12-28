@@ -50,6 +50,7 @@ def say(name, ok, detail=""):
     print(f"[{'OK  ' if ok else 'FAIL'}] {name}  {detail}", flush=True)
     if not ok:
         BAD.append(name)
+        ui.shot(name.replace(" ", "_"))
 
 
 def places(source, *files):
@@ -132,7 +133,12 @@ def main():
     started = time.time()
     process = subprocess.Popen([str(EXE), str(first)], env={**os.environ, "SSAK_CHORD_AUTO_ANALYZE": "1"})
     window = ui.wait_window(process.pid, lambda w: w[2] == "TkTopLevel" and w[1], 90)
-    judge("설치된 앱에서 첫 분석 (한글 폴더·이름)", wait_entry(first), song, truth, started)
+    entry = wait_entry(first, 150)
+    judge("설치된 앱에서 첫 분석 (한글 폴더·이름)", entry, song, truth, started)
+    if entry is None:
+        print("   창:", ui.windows(process.pid), "설정 폴더:", sorted(p.name for p in CONFIG.glob("*")))
+        process.kill()
+        sys.exit(1)
     main_window = window[0]
     time.sleep(2)
     print("   창:", ui.windows(process.pid), ui.rect(main_window))
