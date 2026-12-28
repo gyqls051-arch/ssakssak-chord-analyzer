@@ -162,23 +162,6 @@ def main():
         midi and f"템포 {midi['tempo']:.2f}, 조표 {midi['key']}, 코드 {len(midi_chords(midi))}개, "
                  f"길이(박) {[e - s for s, e, _, _ in midi_chords(midi)]}")
 
-    from PIL import ImageChops, ImageGrab
-
-    def cards():
-        left, top, width, height = ui.rect(main_window)
-        return ImageGrab.grab((left, top + 180, left + width - 30, top + height - 130)).convert("RGB")
-    ui.user32.SetCursorPos(2, 2)
-    time.sleep(0.5)
-    still = [cards()]
-    ui.click(main_window, *spots["listen_btn"][:2])
-    ui.user32.SetCursorPos(2, 2)
-    for wait in (1, 2, 2):
-        time.sleep(wait)
-        still.append(cards())
-    extra = [w for w in ui.windows(process.pid) if w[0] != main_window]
-    moved = [ImageChops.difference(x, y).getbbox() for x, y in zip(still, still[1:])]
-    devices = ui.ctypes.WinDLL("winmm").midiOutGetNumDevs()
-    print(f"[참고] 코드 듣기: 이 PC 의 MIDI 출력 {devices}개, 새 창 {[w[1] for w in extra]}, 듣는 동안 카드 표시가 바뀐 자리 {moved}")
     probe = """
 import ctypes, time
 w, h, t = ctypes.WinDLL("winmm"), ctypes.c_void_p(), time.time()
@@ -194,6 +177,36 @@ if code == 0:
     except subprocess.TimeoutExpired as late:
         direct = f"15초 넘게 멈춤 {late.stdout or ''}"
     print("[참고] 앱 없이 MIDI 출력을 직접 열면:", direct)
+    timeline = """
+import sys, time
+sys.path.insert(0, sys.argv[1])
+import chord_player
+p = chord_player.ChordPlayer([("C", 0, 2), ("G", 2, 4)], tempo=120, notes_fn=lambda c: [60, 64, 67])
+p.play()
+for _ in range(10):
+    time.sleep(0.5)
+    print(p.is_playing(), p.current_index(), repr(p.error), end=" | ")
+"""
+    print("[참고] 재생기만 따로 5초:", subprocess.run([sys.executable, "-c", timeline, str(source)], capture_output=True,
+                                              text=True, encoding="utf-8", timeout=60).stdout)
+    from PIL import ImageChops, ImageGrab
+
+    def cards():
+        left, top, width, height = ui.rect(main_window)
+        return ImageGrab.grab((left, top + 180, left + width - 30, top + height - 130)).convert("RGB")
+    ui.user32.SetCursorPos(2, 2)
+    time.sleep(0.5)
+    still = [cards()]
+    ui.click(main_window, *spots["listen_btn"][:2])
+    ui.user32.SetCursorPos(2, 2)
+    for wait in (1, 2, 2):
+        time.sleep(wait)
+        still.append(cards())
+    extra = [w for w in ui.windows(process.pid) if w[0] != main_window]
+    moved = [ImageChops.difference(x, y).getbbox() for x, y in zip(still, still[1:])]
+    ui.shot("listen")
+    devices = ui.ctypes.WinDLL("winmm").midiOutGetNumDevs()
+    print(f"[참고] 코드 듣기: 이 PC 의 MIDI 출력 {devices}개, 새 창 {[w[1] for w in extra]}, 듣는 동안 카드 표시가 바뀐 자리 {moved}")
     if direct.startswith("열기 0 0"):  # 소리 장치가 없는 PC 에서는 열기가 멈추거나 실패해 앱 탓인지 가릴 수 없다
         say("코드 듣기 (카드 따라가기, 소리는 못 들음)", not extra and all(moved), "1초·3초·5초 화면을 견줌")
     if not extra:
