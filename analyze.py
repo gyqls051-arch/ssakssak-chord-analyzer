@@ -288,20 +288,22 @@ def _track_beats_dp(onset_envelope: np.ndarray, bpm: float, frame_rate: float,
     backlink = np.full(len(localscore), -1, dtype=np.int64)
     cumscore = np.zeros(len(localscore), dtype=np.float64)
     first_beat = True
-    log_fpb = np.log(frames_per_beat)
+    nearest = int(round(frames_per_beat / 2.0))
+    # 앞 비트까지의 거리(가까운 것부터)에 따른 감점. 파이썬 반복으로 매번 계산하면 192kHz 음원에서 1분 넘게 걸린다
+    with np.errstate(divide="ignore"):
+        penalty = tightness * (np.log(np.arange(nearest, 2 * frames_per_beat + 1)) - np.log(frames_per_beat)) ** 2
 
     for i, score_i in enumerate(localscore):
         best_score = -np.inf
         beat_location = -1
-        start = i - int(round(frames_per_beat / 2.0))
-        stop = i - 2 * frames_per_beat
-        for loc in range(start, stop - 1, -1):
-            if loc < 0:
-                break
-            score = cumscore[loc] - tightness * (np.log(i - loc) - log_fpb) ** 2
-            if score > best_score:
-                best_score = score
-                beat_location = loc
+        start = i - nearest
+        if start >= 0:
+            previous = cumscore[max(0, i - 2 * frames_per_beat):start + 1][::-1]
+            scores = previous - penalty[:len(previous)]
+            best = int(np.argmax(scores))
+            if scores[best] > best_score:
+                best_score = scores[best]
+                beat_location = start - best
 
         if beat_location >= 0:
             cumscore[i] = score_i + best_score
