@@ -30,7 +30,7 @@ import scipy.ndimage
 import scipy.signal
 import librosa
 
-from chord_names import NOTE_NAMES, key_name, pitch_class, respell_chord, split_root
+from chord_names import NOTE_NAMES, confidence_label, key_name, pitch_class, respell_chord, split_root
 
 # Windows 콘솔(cp949 등)에서 한글이 깨지지 않도록 UTF-8로 강제 설정
 for _stream in (sys.stdout, sys.stderr):
@@ -849,14 +849,14 @@ def analyze(input_path: str, output_path: str = None, use_sevenths: bool = False
     print("=" * 60)
     print(f"파일: {input_path}")
     print(f"길이: {format_time(duration)}   추정 BPM: {format_bpm(tempo_val)}")
-    print(f"추정 조성: {key_label}  (confidence: {confidence:.2f})")
+    print(f"추정 조성: {key_label}  (확신도: {confidence_label(confidence)})")
     print("-" * 60)
 
     lines = [
         "코드 진행 분석 결과 (참고용 근사치)",
         f"파일: {input_path}",
         f"길이: {format_time(duration)}   추정 BPM: {format_bpm(tempo_val)}",
-        f"추정 조성: {key_label}  (confidence: {confidence:.2f})",
+        f"추정 조성: {key_label}  (확신도: {confidence_label(confidence)})",
         "",
         "코드 진행:",
     ]

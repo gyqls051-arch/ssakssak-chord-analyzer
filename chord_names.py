@@ -6,6 +6,7 @@ NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 FLAT_NAMES = ["C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"]
 _PITCH = {name: i for names in (NOTE_NAMES, FLAT_NAMES) for i, name in enumerate(names)}
 _KEY = re.compile(r"\b([A-G][#b]?) (Major|Minor)\b")
+_CONFIDENCE = re.compile(r"\(confidence: (\d+\.\d+)\)$")
 _REPORT_CHORD = re.compile(r"^(\[\d+:\d\d-\d+:\d\d\] )(\S+)$")
 
 
@@ -47,12 +48,17 @@ def respell_chord(chord: str, key: str) -> str:
     return names[pitch_class(root)] + suffix
 
 
+def confidence_label(confidence: float) -> str:
+    """조성 확신도를 말로. 점수는 완벽한 입력도 0.57쯤이고 조성이 없는 소리도 0.48쯤이라 백분율이 아니다."""
+    return "높음" if confidence >= 0.53 else "보통" if confidence >= 0.5 else "낮음"
+
+
 def respell_report(lines, key: str) -> list[str]:
-    """저장된 결과 글에서 조성과 코드 줄만 고친다. 파일 경로는 건드리지 않는다."""
+    """저장된 결과 글에서 조성(확신도 숫자는 말로)과 코드 줄만 고친다. 파일 경로는 건드리지 않는다."""
     out = []
     for line in lines:
         if line.startswith("추정 조성:"):
-            line = respell_keys(line)
+            line = _CONFIDENCE.sub(lambda m: f"(확신도: {confidence_label(float(m[1]))})", respell_keys(line))
         else:
             line = _REPORT_CHORD.sub(lambda m: m[1] + respell_chord(m[2], key), line)
         out.append(line)

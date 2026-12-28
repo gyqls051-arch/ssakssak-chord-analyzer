@@ -480,7 +480,7 @@ def _build_default_report_lines(path: str, key: str, confidence: float,
         "코드 진행 분석 결과 (참고용 근사치)",
         f"파일: {path}",
         f"길이: {_format_time(duration)}   추정 BPM: {_format_bpm(tempo)}",
-        f"추정 조성: {key or '알 수 없음'}  (confidence: {confidence:.2f})",
+        f"추정 조성: {key or '알 수 없음'}  (확신도: {chord_names.confidence_label(confidence)})",
         "",
         "코드 진행:",
     ]
@@ -760,7 +760,7 @@ def format_result_text(entry: dict, note: str = "") -> str:
         "=" * 60,
         f"파일: {path}",
         f"길이: {_format_time(duration)}   추정 BPM: {_format_bpm(tempo)}",
-        f"추정 조성: {key}  (confidence: {confidence:.2f})",
+        f"추정 조성: {key}  (확신도: {chord_names.confidence_label(confidence)})",
         "-" * 60,
         "  ".join(f"[{_format_time(t0)}-{_format_time(t1)}] {chord}" for chord, t0, t1 in segments),
         "-" * 60,
@@ -1740,7 +1740,7 @@ class App:
             self.view_btn.pack_forget()
         if has_result:
             found = next((x for x in self.result.get("report_lines") or () if x.startswith("감지된 흔한 코드 패턴:")), "")
-            note = [f"조성 확신도 {self.result.get('confidence', 0.0):.2f}", found]
+            note = [f"조성 확신도 {chord_names.confidence_label(self.result.get('confidence', 0.0))}", found]
             self.cards.show([(c, f"{_format_time(t0)} - {_format_time(t1)}") for c, t0, t1 in self.result["segments"]],
                             "  ·  ".join(x for x in note if x)
                             + "\n자동으로 분석한 참고용 근사치라서 실제 코드와 다를 수 있습니다.")

@@ -37,11 +37,18 @@ class ChordNamesTest(unittest.TestCase):
         for sharp, flat in (("A#", "Bb"), ("D#m7", "Ebm7"), ("C#maj7", "Dbmaj7")):
             self.assertEqual(analyze.chord_to_midi_notes(sharp), analyze.chord_to_midi_notes(flat))
 
+    def test_confidence_is_said_in_words(self):
+        def label(chroma):
+            return chord_names.confidence_label(analyze.estimate_key(chroma)[1])
+        self.assertEqual(label(analyze.KS_MAJOR_PROFILE), "높음")
+        self.assertEqual(label(analyze.np.ones(12)), "낮음")
+        self.assertEqual(chord_names.confidence_label(0.51), "보통")
+
     def test_saved_report_changes_only_key_and_chord_lines(self):
         lines = ["파일: C:/A# Major/[0:00-0:02] A#", "추정 조성: A# Major 또는 G Minor  (confidence: 0.53)",
                  "[0:00-0:02] A#", "[59:58-60:02] D#m7", "[60:02-60:04] N.C."]
         fixed = chord_names.respell_report(lines, "Bb Major")
-        self.assertEqual(fixed, ["파일: C:/A# Major/[0:00-0:02] A#", "추정 조성: Bb Major 또는 G Minor  (confidence: 0.53)",
+        self.assertEqual(fixed, ["파일: C:/A# Major/[0:00-0:02] A#", "추정 조성: Bb Major 또는 G Minor  (확신도: 높음)",
                                  "[0:00-0:02] Bb", "[59:58-60:02] Ebm7", "[60:02-60:04] N.C."])
         self.assertEqual(chord_names.respell_report(fixed, "Bb Major"), fixed)
 
