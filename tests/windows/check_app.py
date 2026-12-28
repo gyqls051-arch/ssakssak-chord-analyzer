@@ -194,10 +194,12 @@ for _ in range(10):
     def cards():
         left, top, width, height = ui.rect(main_window)
         return ImageGrab.grab((left, top + 180, left + width - 30, top + height - 130)).convert("RGB")
+    # 방금 분석한 화면에서는 [글로 보기] 다음에 [코드 듣기] 가 온다. 최근 분석을 불러온 화면(자리를 잰 곳)과 순서가 반대다
+    listen = max(spots["listen_btn"], spots["view_btn"])[:2]
     ui.user32.SetCursorPos(2, 2)
     time.sleep(0.5)
     still = [cards()]
-    ui.click(main_window, *spots["listen_btn"][:2])
+    ui.click(main_window, *listen)
     ui.user32.SetCursorPos(2, 2)
     for wait in (1, 2, 2):
         time.sleep(wait)
@@ -207,10 +209,12 @@ for _ in range(10):
     ui.shot("listen")
     devices = ui.ctypes.WinDLL("winmm").midiOutGetNumDevs()
     print(f"[참고] 코드 듣기: 이 PC 의 MIDI 출력 {devices}개, 새 창 {[w[1] for w in extra]}, 듣는 동안 카드 표시가 바뀐 자리 {moved}")
-    if direct.startswith("열기 0 0"):  # 소리 장치가 없는 PC 에서는 열기가 멈추거나 실패해 앱 탓인지 가릴 수 없다
+    if not direct.startswith("열기 0 "):
+        say("소리 장치를 못 여는 PC 에서 코드 듣기를 누르면 안내 창", [w[1] for w in extra] == ["코드 듣기"], str(extra))
+    else:
         say("코드 듣기 (카드 따라가기, 소리는 못 들음)", not extra and all(moved), "1초·3초·5초 화면을 견줌")
     if not extra:
-        ui.click(main_window, *spots["listen_btn"][:2])
+        ui.click(main_window, *listen)
         time.sleep(1)
     for w in extra:
         ui.front(w[0])
