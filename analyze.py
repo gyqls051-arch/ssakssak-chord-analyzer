@@ -975,11 +975,18 @@ def save_midi(segments, midi_path: str, tempo_bpm: float = 0, key: str = ""):
         mf.addKeySignature(0, 0, *key_signature(key))
     mf.addProgramChange(0, 0, 0, 4)  # Electric Piano 1 (앱에서 듣는 소리와 같은 악기)
 
+    # 곡의 첫 박이 격자 한가운데(0.5박)쯤이면 몇 ms 차이로 반올림이 갈려 4박 코드가 3박·5박이 된다.
+    # 코드가 바뀌는 시각들이 격자에서 함께 벗어난 만큼(±0.5박)을 빼고 맞춘다.
+    offset = 0.0
+    if quantize:
+        changes = np.array([t0 for _chord, t0, _t1 in segments[1:]]) * beats_per_sec
+        offset = float(np.angle(np.exp(2j * np.pi * changes).sum())) / (2 * np.pi)
+
     written = 0
     for chord, t0, t1 in segments:
         if quantize:
-            start_beat = round(t0 * beats_per_sec)
-            end_beat = max(round(t1 * beats_per_sec), start_beat + 1)
+            start_beat = max(0, round(t0 * beats_per_sec - offset))
+            end_beat = max(round(t1 * beats_per_sec - offset), start_beat + 1)
         else:
             start_beat = t0 * beats_per_sec
             end_beat = start_beat + max((t1 - t0) * beats_per_sec, 0.1)
