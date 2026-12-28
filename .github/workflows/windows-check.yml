@@ -79,7 +79,7 @@ jobs:
         with:
           python-version: '3.13.6'
       - name: Install locked dependencies
-        run: python -m pip install -r requirements.txt -c requirements-release.txt pyinstaller==6.21.0
+        run: python -m pip install -r requirements.txt -c requirements-release.txt pyinstaller==6.21.0 pytest==8.4.2
       - name: Collect third-party licenses
         run: python scripts/collect_licenses.py --output dist/THIRD_PARTY_LICENSES_FULL.txt --extra assets/brand/LUCIDE-LICENSE.txt --extra fonts/LICENSE --extra licenses/PYTHON-WINDOWS.txt --extra licenses/PYTHON-INCORPORATED.txt --extra licenses/AUDIO-LIBRARIES.txt
       - name: Build exe

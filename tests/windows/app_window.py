@@ -64,10 +64,25 @@ def rect(hwnd):
 
 
 def front(hwnd):
-    user32.keybd_event(0x12, 0, 0, 0)  # Alt 를 한 번 눌러야 다른 프로세스 창을 앞으로 가져올 수 있다
-    user32.SetForegroundWindow(hwnd)
-    user32.keybd_event(0x12, 0, 2, 0)
-    time.sleep(0.4)
+    if user32.GetForegroundWindow() != hwnd:
+        user32.SetForegroundWindow(hwnd)
+        time.sleep(0.4)
+
+
+def press(hwnd, label):
+    """창 안에서 글이 label 인 표준 단추를 누른다."""
+    found = []
+
+    def each(child, _):
+        buf = ctypes.create_unicode_buffer(256)
+        user32.GetWindowTextW(child, buf, 256)
+        if buf.value.replace("&", "") == label:
+            found.append(child)
+        return True
+    user32.EnumChildWindows(hwnd, EnumProc(each), 0)
+    if found:
+        user32.PostMessageW(found[0], 0x00F5, 0, 0)  # BM_CLICK
+    return bool(found)
 
 
 def click(hwnd, x, y):

@@ -101,9 +101,7 @@ def save_with(process, main, spot, ext, stem, folder):
         print("   저장 창이 안 뜸:", ui.windows(process.pid))
         return None
     time.sleep(1.5)
-    print("   저장 창:", dialog[1], [t for t in ui.child_texts(dialog[0]) if stem in t][:2])
-    ui.front(dialog[0])
-    ui.key(0x0D)
+    print("   저장 창:", dialog[1], "저장 단추 누름:", ui.press(dialog[0], "Save"))
     out = folder / f"{stem}_chords{ext}"
     until = time.time() + 60
     while not out.exists() and time.time() < until:
@@ -180,7 +178,7 @@ def main():
     spots = places(source, second)
     started = time.time()
     ui.click(main_window, *spots["analyze_btn"][:2])
-    judge("넘긴 파일을 [분석 시작] 으로 분석", wait_entry(second, 120), song, truth, started)
+    judge("넘긴 파일을 [분석 시작] 으로 분석", wait_entry(second, 60), song, truth, started)
     time.sleep(2)
 
     third, song, truth = made["끌어온 곡"]
@@ -189,7 +187,7 @@ def main():
     spots = places(source, third)
     started = time.time()
     ui.click(main_window, *spots["analyze_btn"][:2])
-    judge("끌어다 놓은 파일 분석", wait_entry(third, 120), song, truth, started)
+    judge("끌어다 놓은 파일 분석", wait_entry(third, 60), song, truth, started)
     time.sleep(2)
 
     code = ui.close(process)
