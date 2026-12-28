@@ -179,8 +179,24 @@ def main():
     moved = [ImageChops.difference(x, y).getbbox() for x, y in zip(still, still[1:])]
     devices = ui.ctypes.WinDLL("winmm").midiOutGetNumDevs()
     print(f"[참고] 코드 듣기: 이 PC 의 MIDI 출력 {devices}개, 새 창 {[w[1] for w in extra]}, 듣는 동안 카드 표시가 바뀐 자리 {moved}")
-    if devices:
+    probe = """
+import ctypes, time
+w, h, t = ctypes.WinDLL("winmm"), ctypes.c_void_p(), time.time()
+code = w.midiOutOpen(ctypes.byref(h), ctypes.c_uint(0xFFFFFFFF), None, None, 0)
+print("열기", code, f"{time.time() - t:.1f}초", flush=True)
+if code == 0:
+    print("소리 보내기", w.midiOutShortMsg(h, 0x403C90), "닫기", w.midiOutReset(h), w.midiOutClose(h), flush=True)
+    print("닫힌 뒤 보내기", w.midiOutShortMsg(h, 0x403C90))
+"""
+    try:
+        direct = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, encoding="utf-8",
+                                timeout=15).stdout.strip().replace("\n", " / ")
+    except subprocess.TimeoutExpired as late:
+        direct = f"15초 넘게 멈춤 {late.stdout or ''}"
+    print("[참고] 앱 없이 MIDI 출력을 직접 열면:", direct)
+    if direct.startswith("열기 0 0"):  # 소리 장치가 없는 PC 에서는 열기가 멈추거나 실패해 앱 탓인지 가릴 수 없다
         say("코드 듣기 (카드 따라가기, 소리는 못 들음)", not extra and all(moved), "1초·3초·5초 화면을 견줌")
+    if not extra:
         ui.click(main_window, *spots["listen_btn"][:2])
         time.sleep(1)
     for w in extra:
