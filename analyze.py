@@ -18,6 +18,7 @@ librosa 기반으로 mp3/wav 파일을 분석해서 대략적인 코드 진행�
 """
 
 import argparse
+import contextlib
 import os
 import pickle
 import secrets
@@ -899,10 +900,24 @@ def analyze(input_path: str, output_path: str = None, use_sevenths: bool = False
     }
 
 
+@contextlib.contextmanager
+def replacing(path: str):
+    """옆의 임시 파일에 다 쓴 뒤 바꿔치기한다. 중간에 실패하면 옛 파일이 그대로 남는다."""
+    target = os.path.realpath(path) if os.path.islink(path) else path
+    tmp = os.path.join(os.path.dirname(target), f".ssak-{secrets.token_hex(8)}{os.path.splitext(target)[1]}")
+    try:
+        yield tmp
+        os.replace(tmp, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
 def write_report(lines, output_path: str) -> bool:
     """결과 텍스트를 파일로 저장."""
     try:
-        with open(output_path, "w", encoding="utf-8") as f:
+        with replacing(output_path) as tmp, open(tmp, "w", encoding="utf-8") as f:
             f.write("\n".join(lines))
         print(f"결과가 저장되었습니다: {output_path}")
         return True
@@ -977,7 +992,7 @@ def save_midi(segments, midi_path: str, tempo_bpm: float = 0, key: str = ""):
         print("[안내] MIDI로 내보낼 코드가 없습니다 (전부 N.C.).")
         return False
 
-    with open(midi_path, "wb") as f:
+    with replacing(midi_path) as tmp, open(tmp, "wb") as f:
         mf.writeFile(f)
     print(f"MIDI 파일이 저장되었습니다: {midi_path} (템포 {bpm:.0f} BPM, 비트 단위 정렬)")
     return True
@@ -1046,7 +1061,8 @@ def save_visualization(segments, duration, input_path, img_path, key_label=""):
 
     plt.tight_layout()
     try:
-        plt.savefig(img_path, dpi=150)
+        with replacing(img_path) as tmp:
+            plt.savefig(tmp, dpi=150)
         print(f"코드 타임라인 이미지가 저장되었습니다: {img_path}")
         return True
     except OSError as e:

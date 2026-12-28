@@ -2,6 +2,7 @@
 
 import pathlib
 import sys
+import tempfile
 import types
 import unittest
 from unittest import mock
@@ -18,11 +19,12 @@ def draw(segments, duration):
     """matplotlib 없이 save_visualization 이 그리는 것을 기록한다."""
     plt, fig, ax = mock.MagicMock(), mock.MagicMock(), mock.MagicMock()
     plt.subplots.return_value = (fig, ax)
+    plt.savefig = lambda path, **_options: pathlib.Path(path).write_bytes(b"png")
     package = types.ModuleType("matplotlib")
     package.use, package.pyplot = mock.Mock(), plt
     with mock.patch.dict(sys.modules, {"matplotlib": package, "matplotlib.pyplot": plt}), \
-            mock.patch("builtins.print"):
-        ok = analyze.save_visualization(segments, duration, "song.wav", "song.png")
+            mock.patch("builtins.print"), tempfile.TemporaryDirectory() as folder:
+        ok = analyze.save_visualization(segments, duration, "song.wav", str(pathlib.Path(folder) / "song.png"))
     return ok, plt.subplots.call_args.kwargs["figsize"], [c.args[2] for c in ax.text.call_args_list]
 
 
