@@ -15,7 +15,7 @@ if _loaded is not None:
     sys.modules["analyze"] = _loaded
 
 
-def draw(segments, duration):
+def draw(segments, duration, name="song.wav"):
     """matplotlib 없이 save_visualization 이 그리는 것을 기록한다."""
     plt, fig, ax = mock.MagicMock(), mock.MagicMock(), mock.MagicMock()
     plt.subplots.return_value = (fig, ax)
@@ -24,7 +24,8 @@ def draw(segments, duration):
     package.use, package.pyplot = mock.Mock(), plt
     with mock.patch.dict(sys.modules, {"matplotlib": package, "matplotlib.pyplot": plt}), \
             mock.patch("builtins.print"), tempfile.TemporaryDirectory() as folder:
-        ok = analyze.save_visualization(segments, duration, "song.wav", str(pathlib.Path(folder) / "song.png"))
+        ok = analyze.save_visualization(segments, duration, name, str(pathlib.Path(folder) / "song.png"))
+    draw.title = ax.set_title.call_args.args[0]
     return ok, plt.subplots.call_args.kwargs["figsize"], [c.args[2] for c in ax.text.call_args_list]
 
 
@@ -48,6 +49,11 @@ class TimelineImageTest(unittest.TestCase):
         self.assertEqual(rows, [[("C", 0, 59.0), ("G", 59.0, 60)], [("G", 0, 60)],
                                 [("G", 0, 10.5), ("Am", 10.5, 30.0)]])
         self.assertEqual(len(analyze.timeline_rows([("C", 0.0, 0.0)], 0.0)[1]), 1)
+
+    def test_dollar_signs_in_the_song_name_are_not_math(self):
+        ok, _size, _names = draw([("C", 0.0, 2.0)], 2.0, name="A$AP - $_^_$ 라이브.mp3")
+        self.assertTrue(ok)
+        self.assertEqual(draw.title, r"코드 타임라인 — A\$AP - \$_^_\$ 라이브.mp3")  # matplotlib 은 \$ 를 글자 $ 로 그린다
 
 
 if __name__ == "__main__":

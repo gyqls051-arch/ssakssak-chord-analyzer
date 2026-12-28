@@ -1068,7 +1068,8 @@ def save_visualization(segments, duration, input_path, img_path, key_label=""):
     ax.set_yticks(range(len(rows)))
     ax.set_yticklabels([format_time(i * row_sec) for i in range(len(rows))])
     ax.set_xlabel("줄 시작부터 지난 시간 (초)" + (f"   ·   추정 조성: {key_label}" if key_label else ""))
-    ax.set_title(f"코드 타임라인 — {os.path.basename(input_path)}")
+    name = os.path.basename(input_path).replace("$", r"\$")  # $ 두 개 사이는 수식으로 읽혀 글자가 깨지거나 저장이 실패한다
+    ax.set_title(f"코드 타임라인 — {name}")
 
     plt.tight_layout()
     try:
