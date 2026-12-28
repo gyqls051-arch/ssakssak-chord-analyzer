@@ -1,0 +1,147 @@
+name: Windows check
+
+on:
+  push:
+    branches:
+      - 'check/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-check-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: "1"
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  tests:
+    name: Test suite on Windows
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13.6'
+      - name: Install locked dependencies
+        run: python -m pip install -r requirements.txt -c requirements-release.txt pytest==8.4.2
+      - name: Analysis engine tests
+        run: python test_analyze.py
+      - name: App tests
+        if: ${{ !cancelled() }}
+        run: python -m unittest discover -s tests -v
+      - name: Signing tests
+        if: ${{ !cancelled() }}
+        run: python -m pytest tests/signing -q -rfEs -p no:cacheprovider
+
+  songs:
+    name: Songs (${{ matrix.version }})
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { version: published, ref: v1.0.4 }
+          - { version: fixed, ref: '' }
+    continue-on-error: ${{ matrix.version == 'published' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.ref }}
+          path: app
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13.6'
+      - name: Install locked dependencies
+        run: python -m pip install -r requirements.txt -c requirements-release.txt
+      - name: Known songs, exports and titles
+        run: python tests/windows/check_songs.py --app app
+
+  build:
+    name: Build, install and use (fixed)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13.6'
+      - name: Install locked dependencies
+        run: python -m pip install -r requirements.txt -c requirements-release.txt pyinstaller==6.21.0
+      - name: Collect third-party licenses
+        run: python scripts/collect_licenses.py --output dist/THIRD_PARTY_LICENSES_FULL.txt --extra assets/brand/LUCIDE-LICENSE.txt --extra fonts/LICENSE --extra licenses/PYTHON-WINDOWS.txt --extra licenses/PYTHON-INCORPORATED.txt --extra licenses/AUDIO-LIBRARIES.txt
+      - name: Build exe
+        run: |
+          pyinstaller --noconfirm --onedir --windowed --version-file version_info.txt --icon "assets/brand/app.ico" --add-data "assets/brand;assets/brand" --add-data "assets/ui;assets/ui" --add-data "fonts;fonts" --add-data "dist/THIRD_PARTY_LICENSES_FULL.txt;." --name "SsakSsakChordAnalyzer" `
+            --collect-all librosa --collect-all soundfile --collect-all audioread `
+            --hidden-import matplotlib.backends.backend_agg gui.py
+      - name: Write keep-list.txt
+        run: python scripts/make_keep_list.py dist/SsakSsakChordAnalyzer
+      - name: Install pinned Inno Setup
+        shell: pwsh
+        run: |
+          $url = "https://github.com/jrsoftware/issrc/releases/download/is-6_7_1/innosetup-6.7.1.exe"
+          $expected = "4d11e8050b6185e0d49bd9e8cc661a7a59f44959a621d31d11033124c4e8a7b0"
+          $installer = Join-Path $env:RUNNER_TEMP "innosetup-6.7.1.exe"
+          Invoke-WebRequest -Uri $url -OutFile $installer
+          $actual = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "Inno Setup SHA-256 mismatch: $actual" }
+          Start-Process -FilePath $installer -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/SP-" -Wait
+      - name: Build unsigned installer
+        shell: pwsh
+        run: |
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /Q installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          Get-ChildItem dist/*.exe | Select-Object Name, Length
+      - name: Install, start, close, reinstall, uninstall
+        run: python tests/windows/check_install.py --setup dist/SsakSsakChordAnalyzer-Setup.exe
+      - name: Use the installed app
+        if: ${{ !cancelled() }}
+        run: python tests/windows/check_app.py --source .
+
+  published-app:
+    name: Published installer
+    runs-on: windows-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          ref: v1.0.4
+          path: app
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13.6'
+      - name: Install locked dependencies
+        run: python -m pip install -r requirements.txt -c requirements-release.txt
+      - name: Download the latest release
+        shell: pwsh
+        run: |
+          $base = "https://github.com/gyqls051-arch/ssakssak-chord-analyzer/releases/latest/download"
+          Invoke-WebRequest "$base/SsakSsakChordAnalyzer-Setup.exe" -OutFile Setup.exe
+          $sum = (Get-FileHash Setup.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $listed = (Invoke-WebRequest "$base/SHA256SUMS.txt").Content
+          if ($listed -is [byte[]]) { $listed = [Text.Encoding]::UTF8.GetString($listed) }
+          "SHA-256 $sum, in SHA256SUMS.txt: $($listed.Contains($sum)), size $((Get-Item Setup.exe).Length)"
+          if (-not $listed.Contains($sum)) { throw "hash not listed" }
+      - name: Install, start, close, reinstall, uninstall
+        run: python tests/windows/check_install.py --setup Setup.exe
+      - name: Use the installed app
+        if: ${{ !cancelled() }}
+        run: python tests/windows/check_app.py --source app
