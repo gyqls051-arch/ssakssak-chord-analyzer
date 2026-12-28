@@ -990,6 +990,25 @@ def save_midi(segments, midi_path: str, tempo_bpm: float = 0, key: str = ""):
 # 시각화
 # ---------------------------------------------------------------------------
 
+TIMELINE_ROW_SEC = 60      # 한 줄에 담는 시간
+TIMELINE_MAX_ROWS = 120    # 두 시간이 넘으면 줄을 늘리지 않고 한 줄에 더 담는다 (그림 크기 한도)
+TIMELINE_WIDTH_IN = 12     # 1인치에 5초
+
+
+def timeline_rows(segments, duration):
+    """코드 구간을 여러 줄로 나눈다. (한 줄의 초, [[(코드, 줄 안 시작초, 줄 안 끝초), ...], ...])"""
+    row_sec = max(TIMELINE_ROW_SEC, duration / TIMELINE_MAX_ROWS)
+    rows = [[] for _ in range(max(1, min(TIMELINE_MAX_ROWS, int(np.ceil(duration / row_sec)))))]
+    for chord, t0, t1 in segments:
+        for i in range(max(0, int(t0 // row_sec)), len(rows)):
+            left, right = max(t0 - i * row_sec, 0), min(t1 - i * row_sec, row_sec)
+            if t1 <= i * row_sec:
+                break
+            if right > left:
+                rows[i].append((chord, left, right))
+    return row_sec, rows
+
+
 def save_visualization(segments, duration, input_path, img_path, key_label=""):
     """코드 타임라인을 PNG 이미지로 저장. 성공 시 True."""
     try:
@@ -1005,19 +1024,27 @@ def save_visualization(segments, duration, input_path, img_path, key_label=""):
         plt.rcParams["font.family"] = ["Malgun Gothic", "sans-serif"]
     plt.rcParams["axes.unicode_minus"] = False
 
-    fig, ax = plt.subplots(figsize=(max(8, duration / 5), 2.5))
+    row_sec, rows = timeline_rows(segments, duration)
+    fig, ax = plt.subplots(figsize=(TIMELINE_WIDTH_IN, 1.2 + 0.7 * len(rows)))
     unique_chords = sorted(set(c for c, _, _ in segments))
     cmap = plt.get_cmap("tab20")
     colors = {c: cmap(i % 20) for i, c in enumerate(unique_chords)}
 
-    for chord, t0, t1 in segments:
-        ax.barh(0, t1 - t0, left=t0, height=0.8, color=colors[chord], edgecolor="white")
-        if t1 - t0 > duration * 0.01:
-            ax.text((t0 + t1) / 2, 0, chord, ha="center", va="center", fontsize=8)
+    sec_per_pt = row_sec / (TIMELINE_WIDTH_IN * 0.9 * 72)
+    for y, row in enumerate(rows):
+        for chord, t0, t1 in row:
+            ax.barh(y, t1 - t0, left=t0, height=0.8, color=colors[chord], edgecolor="white")
+            width = (t1 - t0) / sec_per_pt  # 칸 너비(pt). 8pt 글자는 한 자에 약 5.5pt
+            if width >= len(chord) * 5.5 + 2:
+                ax.text((t0 + t1) / 2, y, chord, ha="center", va="center", fontsize=8)
+            elif width >= 9:  # 좁은 칸은 세로로 적는다
+                ax.text((t0 + t1) / 2, y, chord, ha="center", va="center", fontsize=7, rotation=90)
 
-    ax.set_xlim(0, duration)
-    ax.set_yticks([])
-    ax.set_xlabel("시간 (초)" + (f"   ·   추정 조성: {key_label}" if key_label else ""))
+    ax.set_xlim(0, row_sec)
+    ax.set_ylim(len(rows) - 0.5, -0.5)  # 첫 줄이 맨 위
+    ax.set_yticks(range(len(rows)))
+    ax.set_yticklabels([format_time(i * row_sec) for i in range(len(rows))])
+    ax.set_xlabel("줄 시작부터 지난 시간 (초)" + (f"   ·   추정 조성: {key_label}" if key_label else ""))
     ax.set_title(f"코드 타임라인 — {os.path.basename(input_path)}")
 
     plt.tight_layout()
