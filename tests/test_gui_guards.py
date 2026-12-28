@@ -267,18 +267,75 @@ class UpdateTest(unittest.TestCase):
         titles = [c.args[0] for c in app.dialog.call_args_list]
         self.assertEqual(titles, ["업데이트를 시작하지 않았어요", "업데이트 준비 완료"])
 
-    def test_busy_reason_covers_analysis_saving_and_recent_save(self):
+    def test_busy_reason_covers_analysis_and_saving(self):
         app = make_app()
         self.assertEqual(gui.App._update_busy_reason(app), "")
         app.running = True
         self.assertIn("분석하는 중이라 업데이트를 시작하지 않았어요", gui.App._update_busy_reason(app))
         app.running, app.exporting = False, True
         self.assertIn("파일을 저장하는 중이라 업데이트를 시작하지 않았어요", gui.App._update_busy_reason(app))
-        app.exporting = False
-        app._recent_save_worker = mock.Mock(is_alive=mock.Mock(return_value=True))
-        self.assertIn("분석 결과를 저장하는 중이라", gui.App._update_busy_reason(app))
-        app._recent_save_worker = mock.Mock(is_alive=mock.Mock(return_value=False))
-        self.assertEqual(gui.App._update_busy_reason(app), "")
+
+    def recent_save_app(self, save):
+        """실제 저장 작업자와 실제 업데이트 진행 관리를 쓰는 앱. 디스크에 쓰는 함수만 save 로 바꾼다."""
+        import update_controller
+        patcher = mock.patch.object(gui, "save_recent_analyses", side_effect=save)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        app = make_app()
+        app._recent_path = ROOT / "no-such-recent.json"
+        app._recent_save_worker, app._recent_save_generation = None, 0
+        app._update = update_controller.UpdateController(
+            "1.0.1", ROOT / "no-such-cache", lambda fn: fn(), busy_reason=app._update_busy_reason, run_async=False)
+        app._update.signed_result = mock.Mock(return_value=True)
+        app._update._session = mock.Mock()
+        available = mock.patch.object(update_controller, "in_app_update_available", return_value=True)
+        available.start()
+        self.addCleanup(available.stop)
+        return app
+
+    def finish_recent_save(self, app):
+        self.assertTrue(app._last_recent_save["done"].wait(5))
+        self.assertTrue(app._recent_save_worker._thread.is_alive())  # 저장이 끝나도 스레드는 다음 저장을 기다린다
+
+    def record_analysis(self, app):
+        app._record_recent_analysis("C:/음악/노래.mp3", {"segments": [("C", 0.0, 1.0)], "duration": 1.0}, True)
+        self.addCleanup(app._recent_save_worker.close)
+        self.assertIsInstance(app._recent_save_worker, gui._RecentSaveWorker)
+
+    def test_update_starts_when_nothing_was_saved_yet(self):
+        app = self.recent_save_app(lambda path, entries: entries)
+        app._begin_update("1.99.2")
+        app._update._session.start.assert_called_once_with("1.99.2")
+        app.dialog.assert_not_called()
+
+    def test_update_is_refused_while_recent_save_is_running(self):
+        release = threading.Event()
+
+        def slow_save(path, entries):
+            release.wait(10)
+            return entries
+        app = self.recent_save_app(slow_save)
+        self.record_analysis(app)
+        self.addCleanup(release.set)  # 실패하더라도 작업자를 닫기 전에 저장을 풀어 준다
+        app._begin_update("1.99.2")
+        app._update._session.start.assert_not_called()
+        self.assertIn("분석 결과를 저장하는 중이라 업데이트를 시작하지 않았어요", app.dialog.call_args.args[2])
+        self.assertIn("분석 결과를 저장하는 중이라", app._update.confirm_install())
+        self.assertIn("분석 결과를 저장하는 중이라", app._update.resume())
+
+        release.set()
+        self.finish_recent_save(app)
+        app._begin_update("1.99.2")
+        app._update._session.start.assert_called_once_with("1.99.2")
+
+    def test_update_starts_after_recent_save_finished_or_failed(self):
+        for save in (lambda path, entries: entries, mock.Mock(side_effect=PermissionError("read-only"))):
+            app = self.recent_save_app(save)
+            self.record_analysis(app)
+            self.finish_recent_save(app)
+            app._begin_update("1.99.2")
+            app._update._session.start.assert_called_once_with("1.99.2")
+            app.dialog.assert_not_called()
 
     def test_real_controller_refuses_to_start_and_install_while_busy(self):
         import update_controller

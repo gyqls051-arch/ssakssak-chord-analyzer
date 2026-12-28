@@ -1303,7 +1303,7 @@ class App:
     _analyzing_signature = None
     _pending_update = None
     _killswitch = None       # 이번 실행에서 받은 사용 중지 안내
-    _last_recent_save = None  # 마지막으로 맡긴 최근 분석 저장 (종료할 때 끝났는지 본다)
+    _last_recent_save = None  # 마지막으로 맡긴 최근 분석 저장 (종료·업데이트할 때 끝났는지 본다)
     _quit_deadline = None    # 저장이 끝나길 기다리는 종료의 기한
     kit = None               # 화면 부품. 화면 없이 판단만 시험할 때는 None
     _window_size = (960, 700)
@@ -3155,8 +3155,8 @@ class App:
             return "분석하는 중이라 업데이트를 시작하지 않았어요. 분석이 끝난 뒤에 다시 눌러 주세요."
         if self.exporting:
             return "파일을 저장하는 중이라 업데이트를 시작하지 않았어요. 저장이 끝난 뒤에 다시 눌러 주세요."
-        worker = getattr(self, "_recent_save_worker", None)
-        if worker is not None and worker.is_alive():
+        token = self._last_recent_save  # 저장 스레드는 앱이 끝날 때까지 살아 있으므로 마지막 저장이 끝났는지로 본다
+        if token is not None and not token["done"].is_set():
             return "분석 결과를 저장하는 중이라 업데이트를 시작하지 않았어요. 잠시 뒤에 다시 눌러 주세요."
         return ""
 
