@@ -33,6 +33,7 @@ from tkinter import filedialog, ttk
 from PIL import Image, ImageDraw
 
 import analyze
+import chord_names
 import chord_player
 import report_link
 import ssak_update
@@ -479,7 +480,7 @@ def _build_default_report_lines(path: str, key: str, confidence: float,
         "코드 진행 분석 결과 (참고용 근사치)",
         f"파일: {path}",
         f"길이: {_format_time(duration)}   추정 BPM: {_format_bpm(tempo)}",
-        f"추정 조성: {key or '알 수 없음'}  (confidence: {confidence:.2f})",
+        f"추정 조성: {key or '알 수 없음'}  (확신도: {chord_names.confidence_label(confidence)})",
         "",
         "코드 진행:",
     ]
@@ -536,11 +537,14 @@ def _sanitize_recent_entry(raw) -> dict | None:
     key = key.strip()[:64]
     key_label = raw.get("key_label") if isinstance(raw.get("key_label"), str) else ""
     key_label = key_label.strip()[:64] or key
+    # 예전 버전이 A# Major처럼 샵으로만 적어 둔 결과도 조성에 맞게 고쳐 보여 준다
+    key, key_label = chord_names.respell_keys(key), chord_names.respell_keys(key_label)
+    segments = [(chord_names.respell_chord(chord, key), t0, t1) for chord, t0, t1 in segments]
     use_sevenths = raw.get("use_sevenths") if isinstance(raw.get("use_sevenths"), bool) else True
     analyzed_at = _finite_float(raw.get("analyzed_at"), 0.0, min_value=0.0)
     raw_lines = raw.get("report_lines")
     if isinstance(raw_lines, list) and raw_lines and all(isinstance(x, str) for x in raw_lines) and len(raw_lines) <= 25000:
-        report_lines = [x[:500] for x in raw_lines]
+        report_lines = chord_names.respell_report([x[:500] for x in raw_lines], key)
     else:
         report_lines = _build_default_report_lines(path, key_label, confidence, tempo, duration, segments)
     return {
@@ -756,7 +760,7 @@ def format_result_text(entry: dict, note: str = "") -> str:
         "=" * 60,
         f"파일: {path}",
         f"길이: {_format_time(duration)}   추정 BPM: {_format_bpm(tempo)}",
-        f"추정 조성: {key}  (confidence: {confidence:.2f})",
+        f"추정 조성: {key}  (확신도: {chord_names.confidence_label(confidence)})",
         "-" * 60,
         "  ".join(f"[{_format_time(t0)}-{_format_time(t1)}] {chord}" for chord, t0, t1 in segments),
         "-" * 60,
@@ -1496,7 +1500,7 @@ class App:
                                          width=26, height=MAX_RECENT_ANALYSES)
         self.recent_combo.pack(side="left")
         self.recent_combo.bind("<<ComboboxSelected>>", self._on_recent_selected)
-        self.clear_recent_btn = self._button(recent_row, "비우기", self.clear_recent_analyses, "Band.Bare.TButton",
+        self.clear_recent_btn = self._button(recent_row, "비우기", self.confirm_clear_recent, "Band.Bare.TButton",
                                              "bin", state="disabled")
         self.clear_recent_btn.pack(side="left")
 
@@ -1736,7 +1740,7 @@ class App:
             self.view_btn.pack_forget()
         if has_result:
             found = next((x for x in self.result.get("report_lines") or () if x.startswith("감지된 흔한 코드 패턴:")), "")
-            note = [f"조성 확신도 {self.result.get('confidence', 0.0):.2f}", found]
+            note = [f"조성 확신도 {chord_names.confidence_label(self.result.get('confidence', 0.0))}", found]
             self.cards.show([(c, f"{_format_time(t0)} - {_format_time(t1)}") for c, t0, t1 in self.result["segments"]],
                             "  ·  ".join(x for x in note if x)
                             + "\n자동으로 분석한 참고용 근사치라서 실제 코드와 다를 수 있습니다.")
@@ -2073,6 +2077,13 @@ class App:
         completed = token["done"].wait(wait_seconds)
         note = (self._apply_recent_save_result(generation, token) if completed else "") or ""
         return token, completed, note
+
+    def confirm_clear_recent(self):
+        if self.busy or not self._recent:
+            return
+        self.dialog("최근 분석 비우기", f"최근 분석 {len(self._recent)}개를 비울까요?",
+                    "비운 목록은 되돌릴 수 없고, 다시 보려면 곡을 새로 분석해야 합니다. 음원과 저장한 파일은 그대로 있습니다.",
+                    [("그대로 두기", None), ("비우기", self.clear_recent_analyses)])
 
     def clear_recent_analyses(self):
         if self.busy:

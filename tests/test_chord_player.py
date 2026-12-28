@@ -419,6 +419,45 @@ print(json.dumps({'ok': ok, 'calls': calls}))
             second.stop()
             self.assertTrue(wait_until(lambda: fake.opens == 0))
 
+    def test_device_removed_while_playing_reports_the_error(self):
+        class FakeWinmm:
+            result = 0
+            sent = closes = 0
+
+            def midiOutOpen(self, handle_ref, *args):
+                handle_ref._obj.value = 55
+                return 0
+
+            def midiOutReset(self, handle):
+                return 0
+
+            def midiOutClose(self, handle):
+                self.closes += 1
+                return 0
+
+            def midiOutShortMsg(self, handle, message):
+                self.sent += 1
+                return self.result
+
+        for code, removed in ((6, True), (67, False)):  # MMSYSERR_NODRIVER, MIDIERR_NOTREADY(잠깐 바쁨)
+            fake = FakeWinmm()
+            with self.subTest(code), mock.patch.object(chord_player.ctypes, "WinDLL", return_value=fake, create=True):
+                player = chord_player.ChordPlayer([("C", 0.0, 0.2), ("Am", 0.2, 30.0)], notes_fn=notes_for)
+                self.addCleanup(player.stop)
+                player.play(0)
+                self.assertTrue(wait_until(lambda: fake.sent >= 6))  # 악기·음량 뒤에 첫 코드의 음 네 개
+                self.assertIsNone(player.error)
+                before, fake.result = fake.sent, code
+                if removed:
+                    self.assertTrue(wait_until(lambda: not player.is_playing()))
+                    self.assertEqual(str(player.error), chord_player.DEVICE_ERROR)
+                else:
+                    self.assertTrue(wait_until(lambda: fake.sent >= before + 8))
+                    self.assertIsNone(player.error)
+                    self.assertTrue(player.is_playing())
+                    player.stop()
+                self.assertTrue(wait_until(lambda: fake.closes == 1))
+
     def test_long_chord_restrikes_each_bar_when_tempo_known(self):
         clock = FakeClock()
         player, out = self.make([("C", 0.0, 5.0)], clock=clock, tempo=120.0)

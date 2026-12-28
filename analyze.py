@@ -18,6 +18,7 @@ librosa 기반으로 mp3/wav 파일을 분석해서 대략적인 코드 진행�
 """
 
 import argparse
+import contextlib
 import os
 import pickle
 import secrets
@@ -30,6 +31,8 @@ import scipy.ndimage
 import scipy.signal
 import librosa
 
+from chord_names import NOTE_NAMES, confidence_label, key_name, pitch_class, respell_chord, split_root
+
 # Windows 콘솔(cp949 등)에서 한글이 깨지지 않도록 UTF-8로 강제 설정
 for _stream in (sys.stdout, sys.stderr):
     if hasattr(_stream, "reconfigure"):
@@ -41,6 +44,8 @@ SUPPORTED_EXTS = (".mp3", ".wav", ".flac", ".ogg")
 # 고차 하모닉이 크로마에 추가되지 않아 오히려 잡음이 줄 수 있다.
 # 네이티브 44.1/48kHz 대비 STFT·CQT·HPSS 비용이 절반으로 준다.
 ANALYSIS_SAMPLE_RATE = 22050
+# CQT 크로마의 가장 높은 음(약 4.2kHz)이 담기는 최저 샘플레이트. 8kHz 전화 녹음은 이보다 낮아 올려서 분석한다.
+MIN_CHROMA_SAMPLE_RATE = 11025
 
 # ---------------------------------------------------------------------------
 # numba 캐시 — 쓸 수 있을 때만 쓴다
@@ -132,8 +137,6 @@ def make_numba_cache_optional():
 # 코드 템플릿
 # ---------------------------------------------------------------------------
 
-NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
-
 # quality 접미사 → 인터벌(반음). 트라이어드가 기본, --sevenths 시 7th 3종 추가.
 TRIAD_QUALITIES = {
     "": (0, 4, 7),     # major
@@ -169,14 +172,11 @@ def build_templates(use_sevenths: bool):
 def split_chord_name(chord_name: str):
     """코드 이름을 (루트, 접미사)로 분리. 'C#m' → ('C#', 'm').
 
-    주의: 'C#'가 'C'보다 먼저 매칭되도록 반드시 긴 이름부터 검사한다.
+    플랫 이름도 읽는다. 'Bbm' → ('Bb', 'm').
     """
     if not chord_name or chord_name == NO_CHORD:
         return None, None
-    for name in sorted(NOTE_NAMES, key=len, reverse=True):
-        if chord_name.startswith(name):
-            return name, chord_name[len(name):]
-    return None, None
+    return split_root(chord_name)
 
 
 # ---------------------------------------------------------------------------
@@ -199,8 +199,8 @@ def estimate_key(chroma_mean: np.ndarray):
 
     scores = {}
     for root in range(12):
-        scores[f"{NOTE_NAMES[root]} Major"] = float(np.dot(chroma_norm, np.roll(major, root)))
-        scores[f"{NOTE_NAMES[root]} Minor"] = float(np.dot(chroma_norm, np.roll(minor, root)))
+        scores[key_name(root, "Major")] = float(np.dot(chroma_norm, np.roll(major, root)))
+        scores[key_name(root, "Minor")] = float(np.dot(chroma_norm, np.roll(minor, root)))
 
     best_key = max(scores, key=scores.get)
     sorted_scores = sorted(scores.values(), reverse=True)
@@ -219,14 +219,14 @@ def ambiguous_relative_key(best_key: str, scores: dict) -> str:
     """
     root, quality = best_key.split(" ")
     shift, other = (9, "Minor") if quality == "Major" else (3, "Major")
-    relative = f"{NOTE_NAMES[(NOTE_NAMES.index(root) + shift) % 12]} {other}"
+    relative = key_name(pitch_class(root) + shift, other)
     return relative if scores[best_key] - scores[relative] < RELATIVE_KEY_MAX_GAP else ""
 
 
 def key_signature(key: str):
     """조표를 (개수, 1=샵/-1=플랫, 0=장조/1=단조)로 반환. 나란한조는 조표가 같다."""
     root, quality = key.split(" ")
-    major_root = (NOTE_NAMES.index(root) + (3 if quality == "Minor" else 0)) % 12
+    major_root = (pitch_class(root) + (3 if quality == "Minor" else 0)) % 12
     sharps = major_root * 7 % 12
     count, kind = (sharps, 1) if sharps <= 6 else (12 - sharps, -1)
     return count, kind, int(quality == "Minor")
@@ -290,20 +290,22 @@ def _track_beats_dp(onset_envelope: np.ndarray, bpm: float, frame_rate: float,
     backlink = np.full(len(localscore), -1, dtype=np.int64)
     cumscore = np.zeros(len(localscore), dtype=np.float64)
     first_beat = True
-    log_fpb = np.log(frames_per_beat)
+    nearest = int(round(frames_per_beat / 2.0))
+    # 앞 비트까지의 거리(가까운 것부터)에 따른 감점. 파이썬 반복으로 매번 계산하면 192kHz 음원에서 1분 넘게 걸린다
+    with np.errstate(divide="ignore"):
+        penalty = tightness * (np.log(np.arange(nearest, 2 * frames_per_beat + 1)) - np.log(frames_per_beat)) ** 2
 
     for i, score_i in enumerate(localscore):
         best_score = -np.inf
         beat_location = -1
-        start = i - int(round(frames_per_beat / 2.0))
-        stop = i - 2 * frames_per_beat
-        for loc in range(start, stop - 1, -1):
-            if loc < 0:
-                break
-            score = cumscore[loc] - tightness * (np.log(i - loc) - log_fpb) ** 2
-            if score > best_score:
-                best_score = score
-                beat_location = loc
+        start = i - nearest
+        if start >= 0:
+            previous = cumscore[max(0, i - 2 * frames_per_beat):start + 1][::-1]
+            scores = previous - penalty[:len(previous)]
+            best = int(np.argmax(scores))
+            if scores[best] > best_score:
+                best_score = scores[best]
+                beat_location = start - best
 
         if beat_location >= 0:
             cumscore[i] = score_i + best_score
@@ -424,7 +426,8 @@ def choose_tempo(tempo: float, onset_envelope: np.ndarray, bass_onsets: np.ndarr
     if tempo <= 0 or len(durations) < 4:
         return tempo
     median = np.median(durations)
-    chord_sec = float(durations[np.abs(durations - median) < 0.15].mean())
+    typical = durations[np.abs(durations - median) < 0.15]
+    chord_sec = float(typical.mean()) if len(typical) else np.inf  # 2초·4초 반반처럼 대표 길이가 없으면 후보에서 뺀다
     onset_corr = _autocorrelation(onset_envelope)
     bass_corr = _autocorrelation(bass_onsets)
     weights = np.minimum(durations, 8.0)
@@ -639,7 +642,7 @@ def chord_to_roman(chord_name, key_root, is_major_key):
     if root_name is None:
         return None
 
-    degree = (NOTE_NAMES.index(root_name) - NOTE_NAMES.index(key_root)) % 12
+    degree = (pitch_class(root_name) - pitch_class(key_root)) % 12
     table = SCALE_DEGREES_MAJOR if is_major_key else SCALE_DEGREES_MINOR
     roman = ROMAN_MAJOR if is_major_key else ROMAN_MINOR
     return roman[table[degree]] if degree in table else None
@@ -806,7 +809,7 @@ def analyze(input_path: str, output_path: str = None, use_sevenths: bool = False
 
     y = mixdown_mono(y, sr)
     y_native, sr_native = y, sr
-    if sr > ANALYSIS_SAMPLE_RATE:
+    if sr > ANALYSIS_SAMPLE_RATE or sr < MIN_CHROMA_SAMPLE_RATE:
         y = librosa.resample(y, orig_sr=sr, target_sr=ANALYSIS_SAMPLE_RATE)
         sr = ANALYSIS_SAMPLE_RATE
 
@@ -843,7 +846,7 @@ def analyze(input_path: str, output_path: str = None, use_sevenths: bool = False
     key_label = f"{best_key} 또는 {relative_key}" if relative_key else best_key
 
     print("[6/6] 결과 정리 중...")
-    segments = merge_labels_to_segments(labels, boundary_times)
+    segments = merge_labels_to_segments([respell_chord(c, best_key) for c in labels], boundary_times)
 
     # --- 출력 ---
     print()
@@ -852,14 +855,14 @@ def analyze(input_path: str, output_path: str = None, use_sevenths: bool = False
     print("=" * 60)
     print(f"파일: {input_path}")
     print(f"길이: {format_time(duration)}   추정 BPM: {format_bpm(tempo_val)}")
-    print(f"추정 조성: {key_label}  (confidence: {confidence:.2f})")
+    print(f"추정 조성: {key_label}  (확신도: {confidence_label(confidence)})")
     print("-" * 60)
 
     lines = [
         "코드 진행 분석 결과 (참고용 근사치)",
         f"파일: {input_path}",
         f"길이: {format_time(duration)}   추정 BPM: {format_bpm(tempo_val)}",
-        f"추정 조성: {key_label}  (confidence: {confidence:.2f})",
+        f"추정 조성: {key_label}  (확신도: {confidence_label(confidence)})",
         "",
         "코드 진행:",
     ]
@@ -902,10 +905,24 @@ def analyze(input_path: str, output_path: str = None, use_sevenths: bool = False
     }
 
 
+@contextlib.contextmanager
+def replacing(path: str):
+    """옆의 임시 파일에 다 쓴 뒤 바꿔치기한다. 중간에 실패하면 옛 파일이 그대로 남는다."""
+    target = os.path.realpath(path) if os.path.islink(path) else path
+    tmp = os.path.join(os.path.dirname(target), f".ssak-{secrets.token_hex(8)}{os.path.splitext(target)[1]}")
+    try:
+        yield tmp
+        os.replace(tmp, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
 def write_report(lines, output_path: str) -> bool:
     """결과 텍스트를 파일로 저장."""
     try:
-        with open(output_path, "w", encoding="utf-8") as f:
+        with replacing(output_path) as tmp, open(tmp, "w", encoding="utf-8") as f:
             f.write("\n".join(lines))
         print(f"결과가 저장되었습니다: {output_path}")
         return True
@@ -931,7 +948,7 @@ def chord_to_midi_notes(chord_name: str):
     intervals = qualities.get(suffix)
     if intervals is None:
         return []
-    root_midi = 12 * (MIDI_BASE_OCTAVE + 1) + NOTE_NAMES.index(root)  # C4 = 60
+    root_midi = 12 * (MIDI_BASE_OCTAVE + 1) + pitch_class(root)  # C4 = 60
     return [root_midi + iv for iv in intervals]
 
 
@@ -959,11 +976,26 @@ def save_midi(segments, midi_path: str, tempo_bpm: float = 0, key: str = ""):
         mf.addKeySignature(0, 0, *key_signature(key))
     mf.addProgramChange(0, 0, 0, 4)  # Electric Piano 1 (앱에서 듣는 소리와 같은 악기)
 
+    # 곡의 첫 박이 격자 한가운데(0.5박)쯤이면 몇 ms 차이로 반올림이 갈려 4박 코드가 3박·5박이 된다.
+    # 코드가 바뀌는 시각들이 격자에서 함께 벗어난 만큼(±0.5박)을 빼고 맞춘다.
+    offset = 0.0
+    if quantize:
+        changes = np.array([t0 for _chord, t0, _t1 in segments[1:]]) * beats_per_sec
+        shared = float(np.angle(np.exp(2j * np.pi * changes).sum())) / (2 * np.pi)
+
+        def on_bar(offset):  # 마디(3박 또는 4박) 간격에 맞는 코드 변화의 수
+            beats = np.rint(changes - offset).astype(int)
+            return max(np.bincount(beats % bar).max(initial=0) for bar in (3, 4))
+
+        # 느린 곡은 코드를 반 박 단위로 읽어 반 박 일찍·늦게 잡힌 코드가 섞인다. 마디에 더 잘 맞는 쪽으로 함께 올리거나 내린다
+        offset = max((shared, shared - 0.25, shared + 0.25), key=on_bar)
+        offset = (offset + 0.5) % 1 - 0.5
+
     written = 0
     for chord, t0, t1 in segments:
         if quantize:
-            start_beat = round(t0 * beats_per_sec)
-            end_beat = max(round(t1 * beats_per_sec), start_beat + 1)
+            start_beat = max(0, round(t0 * beats_per_sec - offset))
+            end_beat = max(round(t1 * beats_per_sec - offset), start_beat + 1)
         else:
             start_beat = t0 * beats_per_sec
             end_beat = start_beat + max((t1 - t0) * beats_per_sec, 0.1)
@@ -980,7 +1012,7 @@ def save_midi(segments, midi_path: str, tempo_bpm: float = 0, key: str = ""):
         print("[안내] MIDI로 내보낼 코드가 없습니다 (전부 N.C.).")
         return False
 
-    with open(midi_path, "wb") as f:
+    with replacing(midi_path) as tmp, open(tmp, "wb") as f:
         mf.writeFile(f)
     print(f"MIDI 파일이 저장되었습니다: {midi_path} (템포 {bpm:.0f} BPM, 비트 단위 정렬)")
     return True
@@ -989,6 +1021,25 @@ def save_midi(segments, midi_path: str, tempo_bpm: float = 0, key: str = ""):
 # ---------------------------------------------------------------------------
 # 시각화
 # ---------------------------------------------------------------------------
+
+TIMELINE_ROW_SEC = 60      # 한 줄에 담는 시간
+TIMELINE_MAX_ROWS = 120    # 두 시간이 넘으면 줄을 늘리지 않고 한 줄에 더 담는다 (그림 크기 한도)
+TIMELINE_WIDTH_IN = 12     # 1인치에 5초
+
+
+def timeline_rows(segments, duration):
+    """코드 구간을 여러 줄로 나눈다. (한 줄의 초, [[(코드, 줄 안 시작초, 줄 안 끝초), ...], ...])"""
+    row_sec = max(TIMELINE_ROW_SEC, duration / TIMELINE_MAX_ROWS)
+    rows = [[] for _ in range(max(1, min(TIMELINE_MAX_ROWS, int(np.ceil(duration / row_sec)))))]
+    for chord, t0, t1 in segments:
+        for i in range(max(0, int(t0 // row_sec)), len(rows)):
+            left, right = max(t0 - i * row_sec, 0), min(t1 - i * row_sec, row_sec)
+            if t1 <= i * row_sec:
+                break
+            if right > left:
+                rows[i].append((chord, left, right))
+    return row_sec, rows
+
 
 def save_visualization(segments, duration, input_path, img_path, key_label=""):
     """코드 타임라인을 PNG 이미지로 저장. 성공 시 True."""
@@ -1005,24 +1056,34 @@ def save_visualization(segments, duration, input_path, img_path, key_label=""):
         plt.rcParams["font.family"] = ["Malgun Gothic", "sans-serif"]
     plt.rcParams["axes.unicode_minus"] = False
 
-    fig, ax = plt.subplots(figsize=(max(8, duration / 5), 2.5))
+    row_sec, rows = timeline_rows(segments, duration)
+    fig, ax = plt.subplots(figsize=(TIMELINE_WIDTH_IN, 1.2 + 0.7 * len(rows)))
     unique_chords = sorted(set(c for c, _, _ in segments))
     cmap = plt.get_cmap("tab20")
     colors = {c: cmap(i % 20) for i, c in enumerate(unique_chords)}
 
-    for chord, t0, t1 in segments:
-        ax.barh(0, t1 - t0, left=t0, height=0.8, color=colors[chord], edgecolor="white")
-        if t1 - t0 > duration * 0.01:
-            ax.text((t0 + t1) / 2, 0, chord, ha="center", va="center", fontsize=8)
+    sec_per_pt = row_sec / (TIMELINE_WIDTH_IN * 0.9 * 72)
+    for y, row in enumerate(rows):
+        for chord, t0, t1 in row:
+            ax.barh(y, t1 - t0, left=t0, height=0.8, color=colors[chord], edgecolor="white")
+            width = (t1 - t0) / sec_per_pt  # 칸 너비(pt). 8pt 글자는 한 자에 약 5.5pt
+            if width >= len(chord) * 5.5 + 2:
+                ax.text((t0 + t1) / 2, y, chord, ha="center", va="center", fontsize=8)
+            elif width >= 9:  # 좁은 칸은 세로로 적는다
+                ax.text((t0 + t1) / 2, y, chord, ha="center", va="center", fontsize=7, rotation=90)
 
-    ax.set_xlim(0, duration)
-    ax.set_yticks([])
-    ax.set_xlabel("시간 (초)" + (f"   ·   추정 조성: {key_label}" if key_label else ""))
-    ax.set_title(f"코드 타임라인 — {os.path.basename(input_path)}")
+    ax.set_xlim(0, row_sec)
+    ax.set_ylim(len(rows) - 0.5, -0.5)  # 첫 줄이 맨 위
+    ax.set_yticks(range(len(rows)))
+    ax.set_yticklabels([format_time(i * row_sec) for i in range(len(rows))])
+    ax.set_xlabel("줄 시작부터 지난 시간 (초)" + (f"   ·   추정 조성: {key_label}" if key_label else ""))
+    name = os.path.basename(input_path).replace("$", r"\$")  # $ 두 개 사이는 수식으로 읽혀 글자가 깨지거나 저장이 실패한다
+    ax.set_title(f"코드 타임라인 — {name}")
 
     plt.tight_layout()
     try:
-        plt.savefig(img_path, dpi=150)
+        with replacing(img_path) as tmp:
+            plt.savefig(tmp, dpi=150)
         print(f"코드 타임라인 이미지가 저장되었습니다: {img_path}")
         return True
     except OSError as e:

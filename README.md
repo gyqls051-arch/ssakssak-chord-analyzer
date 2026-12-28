@@ -96,7 +96,7 @@ python analyze.py --input song.mp3 --output chords.txt --sevenths --visualize
    인접 구간에 흡수시킵니다.
 7. **조성 추정** — Krumhansl-Schmuckler 키 프로파일 알고리즘으로 곡 전체 크로마
    분포와 24개 키(장조 12 + 단조 12) 프로파일을 비교해 가장 근접한 키와
-   confidence 점수를 계산합니다. 나란한조(예: C Major와 A Minor)와 점수가 비슷하면
+   확신도(높음/보통/낮음)를 계산합니다. 나란한조(예: C Major와 A Minor)와 점수가 비슷하면
    "C Major 또는 A Minor"처럼 둘 다 표시합니다.
 8. **패턴 감지** — 추정된 키를 기준으로 코드를 로마 숫자 디그리로 변환한 뒤,
    `I-V-vi-IV`, `ii-V-I` 등 흔한 진행 패턴이 있는지 검사합니다.
@@ -134,6 +134,7 @@ $ErrorActionPreference='Stop'; $m='ssakssak-mouse-macro'; $c='ssakssak-chord-ana
 | 파일 | 역할 |
 |---|---|
 | `analyze.py` | 분석 로직 전체 (CLI로도 단독 실행 가능) |
+| `chord_names.py` | 코드·조성 이름 표기 (조성에 맞춘 샵/플랫) |
 | `gui.py` | GUI 껍데기 — 분석은 analyze.py 를 그대로 호출 |
 | `ui_kit.py` | 색, 글꼴, 그림, 공통 부품. 색은 여기 `LIGHT` · `DARK`에서만 바꿈 |
 | `assets/ui`, `fonts` | 화면 그림과 글꼴 (실행 파일에 함께 들어감) |
@@ -164,7 +165,7 @@ $ErrorActionPreference='Stop'; $m='ssakssak-mouse-macro'; $c='ssakssak-chord-ana
 ============================================================
 파일: song.mp3
 길이: 3:24   추정 BPM: 120.5
-추정 조성: C Major  (confidence: 0.87)
+추정 조성: C Major  (확신도: 높음)
 ------------------------------------------------------------
 [0:00-0:04] C  [0:04-0:08] Am  [0:08-0:12] F  [0:12-0:16] G
 ------------------------------------------------------------
